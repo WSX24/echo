@@ -1,0 +1,125 @@
+from collections import defaultdict
+from urllib.parse import quote, urlencode
+
+from .models import Journal, Library
+from .photos import distance
+
+
+def score(photo, voice, selected, relevance=0.):
+    delta = abs((photo.captured_at - voice.recorded_at).total_seconds())
+    proximity = 1 if voice.binding_source == "manual" else 1 / (1 + delta / 30)
+    diversity = min((distance(photo, p) for p in selected), default=32)
+    if not photo.quality or diversity <= 5:
+        return -1
+    return (.40 * proximity + .25 * photo.quality + .15 * min(1, diversity / 32)
+            + .20 * relevance)
+
+
+def generate_log(payload, *, image_paths=None, vectors=None, diagnostics=None):
+    """Optional trusted images or precomputed features. Journal schema is unchanged."""
+    lib = Library.model_validate(payload)
+    photos = {a.id: a for a in lib.assets}
+    voices = [v for v in lib.voices if v.clean_text.strip()]
+    if not voices:
+        raise ValueError("至少留一句声音")
+    from .semantic import image_vectors, similarities, relative_scores, log
+    cosines = {}
+    if image_paths or vectors:
+        try:
+            if vectors is None:
+                bound = {key for voice in voices for key in voice.asset_ids}
+                vectors = image_vectors({key: image_paths[key] for key in bound
+                                         if photos[key].quality and key in image_paths})
+            cosines = similarities(lib, vectors)
+        except Exception as exc:
+            log.warning("Semantic ranking unavailable (%s). Using base scores.", type(exc).__name__)
+    relevance = relative_scores(cosines)
+    candidates = {v.id: [photos[i] for i in v.asset_ids if photos[i].quality]
+                  for v in voices}
+    # Reserve a primary image for constrained bindings before allocating extras.
+    voices.sort(key=lambda v: (len(candidates[v.id]), v.binding_source != "manual",
+                               v.recorded_at, v.id))
+    used = defaultdict(list)
+    picks = defaultdict(list)
+    for extra in (False, True):
+        for v in voices:
+            group = candidates[v.id]
+            chosen = picks[v.id]
+            if extra and (not chosen or (len(v.clean_text) < 24 and len(group) < 4)):
+                continue
+            ranked = []
+            for a in group:
+                day = a.captured_at.date()
+                if chosen and day != chosen[0].captured_at.date():
+                    continue
+                rank = score(a, v, used[day], relevance.get((v.id, a.id), 0.))
+                if diagnostics is not None:
+                    entry = diagnostics.setdefault((v.id, a.id), {
+                        "cosine": cosines.get(v.id, {}).get(a.id),
+                        "semantic_points": round(.20 * relevance.get((v.id, a.id), 0.), 4)})
+                    entry["secondary" if extra else "primary"] = round(rank, 4)
+                if rank >= 0:
+                    ranked.append((-rank, a.captured_at, a.id))
+            if ranked:
+                a = photos[min(ranked)[2]]
+                chosen.append(a)
+                used[a.captured_at.date()].append(a)
+    days = defaultdict(list)
+    for v in voices:
+        group = picks[v.id]
+        if not group:
+            continue
+        stamp = group[0].captured_at
+        days[stamp.date()].append(dict(time=stamp.strftime("%H:%M"), voice_id=v.id,
+                                       text=v.clean_text, asset_ids=[a.id for a in group],
+                                       layout="split" if len(group) == 2 else "full"))
+    if not days:
+        raise ValueError("没有可用的配图")
+    return Journal(library_id=lib.id, title=lib.name, date_range=(min(days), max(days)),
+                   photo_count=sum(map(len, picks.values())),
+                   voice_count=sum(map(len, days.values())),
+                   days=[dict(date=d, entries=sorted(rows, key=lambda r: r["time"]))
+                         for d, rows in sorted(days.items())]).model_dump(mode="json")
+
+
+def search(libraries, query):
+    term = query.strip().casefold()
+    if not term:
+        return []
+    hits = []
+    for payload in libraries:
+        lib = Library.model_validate(payload)
+        bound = defaultdict(list)
+        for v in sorted(lib.voices, key=lambda v: (v.recorded_at, v.id)):
+            if not v.clean_text.strip():
+                continue
+            rank = max((weight for weight, value in [(3, v.clean_text), (2, v.summary),
+                        *((2, k) for k in v.keywords)] if term in value.casefold()), default=0)
+            for key in v.asset_ids:
+                bound[key].append((rank, v))
+        for a in lib.assets:
+            stamp = a.captured_at
+            day = stamp.date().isoformat()
+            matches = [(rank, v) for rank, v in bound[a.id] if rank]
+            if not matches and term not in lib.name.casefold() and term not in day:
+                continue
+            rows = matches or bound[a.id]
+            voice = rows[0][1] if rows else None
+            slot = ("dawn", "morning", "afternoon", "evening")[stamp.hour // 6]
+            link = "/library/" + quote(lib.id, safe="") + "?" + urlencode(
+                dict(date=day, slot=slot, focus=a.id))
+            item = dict(library_id=lib.id, library_name=lib.name, asset_id=a.id, date=day,
+                        voice_id=voice.id if voice else None, clean_text=voice.clean_text if voice else "",
+                        more_voices=max(0, len(rows)-1), link=link, folded=[])
+            order = (-max((r + 1 for r, _ in rows), default=0),
+                     -stamp.timestamp(), -a.quality, lib.id, a.id)
+            hits.append((order, item))
+    visible, groups = [], defaultdict(list)
+    for _, item in sorted(hits, key=lambda pair: pair[0]):
+        group = groups[item["library_id"], item["voice_id"]]
+        if item["voice_id"] and len(group) >= 3:
+            group[2]["folded"].append(item)
+        else:
+            group.append(item)
+            visible.append(item)
+    return visible

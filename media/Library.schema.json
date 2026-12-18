@@ -1,0 +1,137 @@
+{
+  "$defs": {
+    "Photo": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "captured_at": {
+          "format": "date-time",
+          "title": "Captured At",
+          "type": "string"
+        },
+        "quality": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Quality",
+          "type": "number"
+        },
+        "fingerprint": {
+          "minLength": 1,
+          "title": "Fingerprint",
+          "type": "string"
+        },
+        "phash": {
+          "pattern": "^[0-9a-f]{16}$",
+          "title": "Phash",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "captured_at",
+        "quality",
+        "fingerprint",
+        "phash"
+      ],
+      "title": "Photo",
+      "type": "object"
+    },
+    "Voice": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "recorded_at": {
+          "format": "date-time",
+          "title": "Recorded At",
+          "type": "string"
+        },
+        "asset_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Asset Ids",
+          "type": "array"
+        },
+        "binding_source": {
+          "enum": [
+            "auto",
+            "manual"
+          ],
+          "title": "Binding Source",
+          "type": "string"
+        },
+        "clean_text": {
+          "title": "Clean Text",
+          "type": "string"
+        },
+        "summary": {
+          "default": "",
+          "title": "Summary",
+          "type": "string"
+        },
+        "keywords": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Keywords",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "recorded_at",
+        "asset_ids",
+        "binding_source",
+        "clean_text"
+      ],
+      "title": "Voice",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "id": {
+      "minLength": 1,
+      "title": "Id",
+      "type": "string"
+    },
+    "name": {
+      "minLength": 1,
+      "title": "Name",
+      "type": "string"
+    },
+    "assets": {
+      "items": {
+        "$ref": "#/$defs/Photo"
+      },
+      "title": "Assets",
+      "type": "array"
+    },
+    "voices": {
+      "items": {
+        "$ref": "#/$defs/Voice"
+      },
+      "title": "Voices",
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "assets",
+    "voices"
+  ],
+  "title": "Library",
+  "type": "object"
+}

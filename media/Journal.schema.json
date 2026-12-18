@@ -1,0 +1,137 @@
+{
+  "$defs": {
+    "Day": {
+      "additionalProperties": false,
+      "properties": {
+        "date": {
+          "format": "date",
+          "title": "Date",
+          "type": "string"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/Entry"
+          },
+          "minItems": 1,
+          "title": "Entries",
+          "type": "array"
+        }
+      },
+      "required": [
+        "date",
+        "entries"
+      ],
+      "title": "Day",
+      "type": "object"
+    },
+    "Entry": {
+      "additionalProperties": false,
+      "properties": {
+        "time": {
+          "pattern": "^([01]\\d|2[0-3]):[0-5]\\d$",
+          "title": "Time",
+          "type": "string"
+        },
+        "voice_id": {
+          "minLength": 1,
+          "title": "Voice Id",
+          "type": "string"
+        },
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        },
+        "layout": {
+          "enum": [
+            "full",
+            "split",
+            "text"
+          ],
+          "title": "Layout",
+          "type": "string"
+        },
+        "asset_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 2,
+          "minItems": 1,
+          "title": "Asset Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "time",
+        "voice_id",
+        "text",
+        "layout",
+        "asset_ids"
+      ],
+      "title": "Entry",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Version",
+      "type": "string"
+    },
+    "library_id": {
+      "minLength": 1,
+      "title": "Library Id",
+      "type": "string"
+    },
+    "title": {
+      "minLength": 1,
+      "title": "Title",
+      "type": "string"
+    },
+    "date_range": {
+      "maxItems": 2,
+      "minItems": 2,
+      "prefixItems": [
+        {
+          "format": "date",
+          "type": "string"
+        },
+        {
+          "format": "date",
+          "type": "string"
+        }
+      ],
+      "title": "Date Range",
+      "type": "array"
+    },
+    "photo_count": {
+      "title": "Photo Count",
+      "type": "integer"
+    },
+    "voice_count": {
+      "title": "Voice Count",
+      "type": "integer"
+    },
+    "days": {
+      "items": {
+        "$ref": "#/$defs/Day"
+      },
+      "minItems": 1,
+      "title": "Days",
+      "type": "array"
+    }
+  },
+  "required": [
+    "library_id",
+    "title",
+    "date_range",
+    "photo_count",
+    "voice_count",
+    "days"
+  ],
+  "title": "Journal",
+  "type": "object"
+}
