@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ journal.title }}</title>
+  <style>
+    {% if font %}
+    @font-face { font-family: "Echo Sans"; src: url("font"); font-weight: 100 900; font-display: swap; }
+    {% endif %}
+    :root { color-scheme: light; background: #f7f3eb; color: #242721; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: "Echo Sans", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei",
+      "PingFang SC", sans-serif;
+    }
+    main { max-width: 1080px; margin: auto; padding: clamp(24px, 7vw, 76px); }
+    header { padding: 14px 0 clamp(28px, 6vw, 65px); }
+    h1 {
+      margin: 0 0 14px; font-size: clamp(34px, 7vw, 76px); letter-spacing: -.045em;
+      line-height: 1.14; overflow-wrap: anywhere;
+    }
+    .range { color: #52594d; font-size: clamp(14px, 2.2vw, 23px); margin: 0; }
+    section { border-top: 1px solid #b8b7a6; padding: 24px 0 36px; }
+    h2 { margin: 0 0 22px; color: #3b563e; font-size: clamp(20px, 3vw, 32px); }
+    article { margin: 0 0 28px; break-inside: avoid; background: #fffdf8; border-radius: 16px; overflow: hidden; }
+    article:last-child { margin-bottom: 0; }
+    .photos { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .split .photos { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    img { display: block; width: 100%; aspect-ratio: 16 / 10; object-fit: cover; }
+    .split img { aspect-ratio: 1; }
+    .caption { margin: 0; padding: clamp(16px, 4vw, 38px); }
+    .caption time { color: #52594d; font-size: clamp(13px, 1.7vw, 18px); }
+    blockquote {
+      margin: 8px 0 0; font-size: clamp(18px, 3vw, 32px); line-height: 1.55;
+      white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    @media print {
+      @page { margin: 12mm; }
+      main { padding: 0; }
+      h2 { break-after: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>{{ journal.title }}</h1>
+      <p class="range"><time>{{ journal.date_range[0] }}</time>{% if journal.date_range[0] != journal.date_range[1] %} – <time>{{ journal.date_range[1] }}</time>{% endif %}</p>
+    </header>
+    {% for day in journal.days %}
+    <section>
+      <h2><time>{{ day.date }}</time></h2>
+      {% for entry in day.entries %}
+      <article class="{{ entry.layout }}">
+        {% set caption %}
+        <div class="caption">
+          <time datetime="{{ day.date }}T{{ entry.time }}">{{ entry.time }}</time>
+          <blockquote>{{ entry.text }}</blockquote>
+        </div>
+        {% endset %}
+        {% if entry.layout == "text" %}{{ caption }}{% endif %}
+        <div class="photos">
+          {% for asset_id in entry.asset_ids %}<img src="photos/{{ photos[asset_id] }}" alt="">{% endfor %}
+        </div>
+        {% if entry.layout != "text" %}{{ caption }}{% endif %}
+      </article>
+      {% endfor %}
+    </section>
+    {% endfor %}
+  </main>
+</body>
+</html>
