@@ -30,7 +30,7 @@ $env:ECHO_FONT = 'C:/Windows/Fonts/NotoSansSC-VF.ttf'
 
 `ECHO_TOKENS` 是操作者签发的账号到随机令牌映射。重启服务时沿用同一映射。Android 发送 `Authorization: Bearer <token>`，写操作另外发送 UUID 格式的 `Idempotency-Key`。私有缩略图、音频和长图 GET 请求也需要 Bearer 凭证。
 
-真机联调使用手机可访问的 HTTPS 域名作为 `ECHO_PUBLIC_URL`，由反向代理提供 TLS，并允许至少 65 MiB 的请求体。局域网演示可绑定电脑的局域网地址，把 `ECHO_PUBLIC_URL` 设为同一地址和端口。用单进程启动并固定数据目录。部署时将 `ECHO_FONT` 指向授权部署的思源黑体或 Noto Sans SC 字体文件。服务生成的媒体 URL 使用配置中的入口地址。
+真机联调使用手机可访问的 HTTPS 域名作为 `ECHO_PUBLIC_URL`，由反向代理提供 TLS，并允许至少 65 MiB 的请求体。局域网演示可绑定电脑的局域网地址，把 `ECHO_PUBLIC_URL` 设为同一地址和端口。用单进程启动并固定数据目录，服务启动时会独占该目录的后台任务。部署时将 `ECHO_FONT` 指向授权部署的思源黑体或 Noto Sans SC 字体文件。服务生成的媒体 URL 使用配置中的入口地址。
 
 ## API 联调
 

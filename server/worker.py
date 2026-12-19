@@ -14,7 +14,7 @@ from .protocol import ApiError
 from .render import render_journal
 from .storage import json_text
 
-log = logging.getLogger("echo.worker")
+log = logging.getLogger("uvicorn.error.echo.worker")
 
 
 class Worker:
@@ -41,6 +41,7 @@ class Worker:
             self.storage.garbage(db, (
                 f"staging/{path.name}" for path in (self.storage.root / "staging").iterdir()
             ))
+            self.storage.collect_unreferenced_uploads(db)
         self.storage.sweep()
         self.thread = Thread(target=self.run, daemon=True, name="echo-jobs")
         self.maintenance = Thread(target=self.clean, daemon=True, name="echo-storage")
@@ -90,7 +91,7 @@ class Worker:
         with self.storage.connect(write=True) as db:
             job = db.execute(
                 """SELECT * FROM jobs WHERE status='queued' OR (kind='journal' AND status='transcribing')
-                   ORDER BY CASE kind WHEN 'asr' THEN 0 ELSE 1 END, created_at, id LIMIT 1"""
+                   ORDER BY rowid LIMIT 1"""
             ).fetchone()
             if job is None:
                 return None
@@ -101,8 +102,11 @@ class Worker:
                 changed = db.execute(
                     """UPDATE jobs SET status='transcribing', progress=20 WHERE kind='journal'
                        AND status='queued' AND library_id=?
-                       AND ? IN (SELECT value FROM json_each(payload,'$.voice_ids')) RETURNING id""",
-                    (job["library_id"], voice_id),
+                       AND (? IN (SELECT value FROM json_each(payload,'$.asr_jobs'))
+                            OR (json_type(payload,'$.asr_jobs') IS NULL AND created_at>=?
+                                AND ? IN (SELECT value FROM json_each(payload,'$.voice_ids'))))
+                       RETURNING id""",
+                    (job["library_id"], job["id"], job["created_at"], voice_id),
                 ).fetchall()
                 for row in changed:
                     log.info("job=%s status=transcribing", row["id"])
@@ -150,22 +154,30 @@ class Worker:
 
     def generate(self, job, payload):
         with self.storage.connect() as db:
+            voice_ids = set(payload["voice_ids"])
             voices = [
-                voice for voice in voice_rows(db, job["library_id"]) if voice["id"] in payload["voice_ids"]
+                voice for voice in voice_rows(db, job["library_id"]) if voice["id"] in voice_ids
             ]
-        usable = [p4_voice(voice) for voice in voices if voice["status"] == "ready"]
+            asr_status = self.snapshot_asr_status(db, job, payload)
+        failed = any(asr_status.get(voice["id"], voice["status"]) == "failed" for voice in voices)
+        usable = [
+            p4_voice(voice) for voice in voices
+            if voice["status"] == "ready" and asr_status.get(voice["id"], "completed") == "completed"
+        ]
         if not usable:
-            if any(voice["status"] == "failed" for voice in voices):
+            if failed:
                 raise ApiError(422, "ASR_FAILED", "转写失败，请重试转写后重新生成", True)
             raise ApiError(422, "NO_SPEECH", "至少留一句声音")
         pipeline = self.pipeline()
         photos = []
-        sources = {}
+        sources = {asset["id"]: self.storage.root / asset["original"] for asset in payload["assets"]}
+        missing = [asset_id for asset_id, path in sources.items() if not path.is_file()]
+        if missing:
+            raise ApiError(409, "MISSING_ORIGINALS", "生成所需原片不可用，请重新确认上传", True, {"asset_ids": missing})
         for asset in payload["assets"]:
-            path = self.storage.root / asset["original"]
+            path = sources[asset["id"]]
             try:
                 scores = pipeline.analyze(path)
-                sources[asset["id"]] = path
                 photos.append(dict(
                     {key: asset[key] for key in ("id", "captured_at", "fingerprint")},
                     quality=scores["quality"], phash=scores["phash"],
@@ -201,6 +213,24 @@ class Worker:
                 log.exception("Journal rendering failed job=%s", job["id"])
                 raise ApiError(500, "RENDER_FAILED", "图文日志渲染失败", True) from None
             self.publish(job, payload, target, width, height)
+
+    @staticmethod
+    def snapshot_asr_status(db, job, payload):
+        if "asr_jobs" in payload:
+            attempts = payload["asr_jobs"]
+            status = {row["id"]: row["status"] for row in db.execute(
+                """SELECT id,status FROM jobs WHERE library_id=? AND kind='asr'
+                   AND id IN (SELECT value FROM json_each(?))""",
+                (job["library_id"], json_text(list(attempts.values()))),
+            )}
+            return {voice_id: status.get(attempt_id, "failed") for voice_id, attempt_id in attempts.items()}
+
+        # Queued jobs written before ASR attempts were recorded can use the latest attempt at submission.
+        return {row["voice_id"]: row["status"] for row in db.execute(
+            """SELECT status,json_extract(payload,'$.voice_id') AS voice_id FROM jobs
+               WHERE library_id=? AND kind='asr' AND created_at<=? ORDER BY created_at,id""",
+            (job["library_id"], job["created_at"]),
+        )}
 
     def publish(self, job, payload, target, width, height):
         destination = self.storage.root / "artifacts" / job["id"]
@@ -248,6 +278,9 @@ def validate_journal(pipeline, library, output):
     assets = {photo.id: photo for photo in library.assets}
     voices = {voice.id: voice for voice in library.voices}
     for day in journal.days:
+        times = [entry.time for entry in day.entries]
+        if times != sorted(times):
+            raise ValueError("Journal entries are out of chronological order")
         for entry in day.entries:
             voice = voices.get(entry.voice_id)
             if voice is None or entry.text != voice.clean_text.strip() or not set(entry.asset_ids) <= set(voice.asset_ids):

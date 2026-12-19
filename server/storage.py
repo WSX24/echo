@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import sqlite3
 import time
@@ -67,6 +68,18 @@ class Storage:
             db.executescript(Path(__file__).with_name("schema.sql").read_text("utf-8"))
 
     @contextmanager
+    def exclusive_worker(self):
+        # Keep a separate database locked for the worker lifetime. App transactions use echo.sqlite3.
+        with closing(sqlite3.connect(self.root / "worker.sqlite3", isolation_level=None, timeout=0)) as lock:
+            try:
+                lock.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as exc:
+                if str(exc) != "database is locked":
+                    raise
+                raise RuntimeError("Another Echo worker is using this data directory") from exc
+            yield
+
+    @contextmanager
     def connect(self, *, write=False):
         db = sqlite3.connect(self.database, isolation_level=None, timeout=15)
         db.row_factory = sqlite3.Row
@@ -91,34 +104,60 @@ class Storage:
     def garbage(db, paths):
         db.executemany("INSERT OR IGNORE INTO garbage VALUES (?)", ((path,) for path in paths if path))
 
+    def original_available(self, asset, now):
+        return bool(
+            asset["original"]
+            and (asset["original_expires"] is None or asset["original_expires"] > now)
+            and (self.root / asset["original"]).is_file()
+        )
+
+    def retire_originals(self, db, library_id, originals, message):
+        ids_by_path = {row["original"]: row["photo_id"] for row in originals if row["original"]}
+        if not ids_by_path:
+            return
+        active = db.execute(
+            """SELECT id,payload FROM jobs WHERE library_id=? AND kind='journal'
+               AND status IN ('queued','transcribing','selecting','rendering')""",
+            (library_id,),
+        ).fetchall()
+        for job in active:
+            affected = [
+                asset["id"] for asset in json.loads(job["payload"])["assets"] if asset["original"] in ids_by_path
+            ]
+            if affected:
+                error = json_text({
+                    "code": "MISSING_ORIGINALS", "message": message, "retryable": True,
+                    "details": {"asset_ids": affected},
+                })
+                db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?", (error, job["id"]))
+        db.executemany(
+            """UPDATE assets SET original=NULL,original_expires=NULL
+               WHERE library_id=? AND photo_id=? AND original=?""",
+            ((library_id, photo_id, path) for path, photo_id in ids_by_path.items()),
+        )
+        db.execute("UPDATE libraries SET revision=revision+1 WHERE id=?", (library_id,))
+        self.garbage(db, ids_by_path)
+
+    def collect_unreferenced_uploads(self, db):
+        referenced = {row[0] for row in db.execute(
+            """SELECT thumbnail FROM photos UNION SELECT original FROM assets
+               UNION SELECT path FROM chunks UNION SELECT audio FROM voices"""
+        )}
+        self.garbage(db, (
+            f"media/{path.name}" for path in (self.root / "media").iterdir()
+            if re.fullmatch(r"[0-9a-f]{32}\.(jpg|png|wav)", path.name) and f"media/{path.name}" not in referenced
+        ))
+
     def sweep(self, now=None):
         now = int(time.time()) if now is None else now
         with self.connect(write=True) as db:
-            expired = db.execute(
-                """SELECT a.library_id, a.photo_id, a.original
-                   FROM assets a WHERE a.original_expires <= ?""",
-                (now,),
-            ).fetchall()
-            for row in expired:
-                error = json_text({
-                    "code": "MISSING_ORIGINALS", "message": "云端原片已过期，请重新确认上传",
-                    "retryable": True, "details": {"asset_ids": [row["photo_id"]]},
-                })
-                db.execute(
-                    """UPDATE jobs SET status='failed',error=? WHERE library_id=? AND kind='journal'
-                       AND status IN ('queued','transcribing','selecting','rendering')
-                       AND ? IN (SELECT json_extract(value,'$.original') FROM json_each(payload,'$.assets'))""",
-                    (error, row["library_id"], row["original"]),
-                )
-            db.executemany(
-                "UPDATE assets SET original = NULL, original_expires = NULL WHERE library_id = ? AND photo_id = ?",
-                ((row["library_id"], row["photo_id"]) for row in expired),
-            )
-            db.executemany(
-                "UPDATE libraries SET revision = revision + 1 WHERE id = ?",
-                ((key,) for key in {row["library_id"] for row in expired}),
-            )
-            self.garbage(db, (row["original"] for row in expired))
+            expired = {}
+            for row in db.execute(
+                "SELECT library_id,photo_id,original FROM assets WHERE original_expires<=?", (now,),
+            ):
+                expired.setdefault(row["library_id"], []).append(row)
+            for library_id, originals in expired.items():
+                self.retire_originals(db, library_id, originals, "云端原片已过期，请重新确认上传")
 
             orphaned = db.execute(
                 """SELECT c.path FROM chunks c JOIN recordings r

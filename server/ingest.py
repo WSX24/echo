@@ -1,5 +1,6 @@
 import hashlib
 import math
+import struct
 import wave
 from contextlib import contextmanager
 from pathlib import Path
@@ -61,7 +62,7 @@ def check_chunk(path, duration_ms):
             frames = audio.getnframes()
             if not frames or len(audio.readframes(frames)) != 2 * frames:
                 raise unsupported("音频分片不完整")
-    except (wave.Error, EOFError):
+    except (wave.Error, EOFError, struct.error):
         raise unsupported("音频分片无法解码") from None
     if abs(frames * 1000 / SAMPLE_RATE - duration_ms) >= 1:
         raise unsupported("音频分片声明时长与实际时长不符")

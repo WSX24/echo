@@ -1,13 +1,15 @@
 import io
 import json
 import random
+import sqlite3
 import time
 import unittest
 import wave
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ from PIL import Image
 from .app import create_app
 from .catalog import media_pipeline
 from .storage import Settings
+from .worker import validate_journal
 
 STAMP = "2026-11-02T14:32:00+08:00"
 OTHER = {"Authorization": "Bearer " + "b" * 40}
@@ -39,6 +42,31 @@ def photo(seed=1, *, side=240, format="JPEG"):
 
 def path(url):
     return urlsplit(url).path
+
+
+class JournalValidationTests(unittest.TestCase):
+    def test_requires_daily_entries_in_time_order(self):
+        pipeline = media_pipeline()
+        library = pipeline.Library.model_validate({
+            "id": "lib", "name": "按时排序",
+            "assets": [
+                {"id": str(index), "captured_at": f"2026-11-02T14:3{index}:00+08:00",
+                 "quality": 0.8, "fingerprint": str(index), "phash": phash}
+                for index, phash in enumerate(("0000000000000000", "ffffffffffffffff"), start=1)
+            ],
+            "voices": [
+                {"id": f"v{index}", "asset_ids": [str(index)], "recorded_at": STAMP,
+                 "binding_source": "manual", "clean_text": "同一天的原话"}
+                for index in (1, 2)
+            ],
+        })
+        journal = pipeline.generate_log(library)
+        self.assertEqual(validate_journal(pipeline, library, journal), journal)
+        for invalid_entries in ([], list(reversed(journal["days"][0]["entries"]))):
+            malformed = deepcopy(journal)
+            malformed["days"][0]["entries"] = invalid_entries
+            with self.subTest(entry_count=len(invalid_entries)), self.assertRaises(ValueError):
+                validate_journal(pipeline, library, malformed)
 
 
 class ApiTests(unittest.TestCase):
@@ -137,7 +165,7 @@ class ApiTests(unittest.TestCase):
         self.asr.side_effect = [RuntimeError("transient"), {"clean_text": "安静。", "timestamps_ms": [[0, 200]]}]
         voice = self.upload(library, finish)
         voice_id = voice.json()["voice_id"]
-        with self.assertLogs("echo.worker", "WARNING"):
+        with self.assertLogs("uvicorn.error.echo.worker", "WARNING"):
             self.app.state.worker.step()
         self.assertEqual(self.detail(library)["voices"][0]["status"], "failed")
         for _ in range(2):
@@ -172,6 +200,56 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.write("DELETE", f"/libraries/{library}").status_code, 204)
         self.assertEqual(self.client.get(image_link).status_code, 200)
 
+    def test_search_scores_available_thumbnail_without_original(self):
+        library = self.library("按照片质量搜索")
+        fallback = self.register(library, 1)
+        with_thumbnail = self.register(library, 2, photo())
+        self.pipeline.analyze = Mock(return_value={"quality": 0.75, "phash": "0123456789abcdef"})
+        for _ in range(2):
+            result = self.client.get("/api/v1/search", params={"q": "照片质量"})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual([row["asset_id"] for row in result.json()["items"]], [with_thumbnail, fallback])
+        self.pipeline.analyze.assert_called_once()
+        self.assertEqual(self.detail(library)["missing_originals"]["count"], 2)
+
+    def test_busy_storage_returns_retry_after_and_keeps_idempotency_key(self):
+        key = str(uuid4())
+        with patch.object(self.app.state.storage, "connect", side_effect=sqlite3.OperationalError("database is locked")):
+            result = self.write("POST", "/libraries", key=key, json={"name": "暂时繁忙"})
+        self.assertEqual(result.status_code, 503, result.text)
+        self.assertEqual(result.json()["error"]["code"], "SERVICE_BUSY")
+        self.assertEqual(result.headers["Retry-After"], "2")
+        self.assertEqual(self.write("POST", "/libraries", key=key, json={"name": "暂时繁忙"}).status_code, 201)
+
+    def test_deleted_library_creation_key_does_not_report_success(self):
+        key = str(uuid4())
+        body = {"name": "需保留删除状态"}
+        library = self.write("POST", "/libraries", key=key, json=body).json()["id"]
+        delete_key = str(uuid4())
+        for _ in range(2):
+            self.assertEqual(self.write("DELETE", f"/libraries/{library}", key=delete_key).status_code, 204)
+        self.assertEqual(self.write("POST", "/libraries", key=key, json=body).status_code, 404)
+        self.assertEqual(self.client.get("/api/v1/libraries").json()["items"], [])
+
+    def test_storage_worker_lock_and_orphan_recovery(self):
+        library = self.library()
+        self.register(library, data=photo())
+        media = self.root / "media"
+        thumbnail = next(media.iterdir())
+        orphan = media / f"{uuid4().hex}.jpg"
+        orphan.write_bytes(photo())
+        storage = self.app.state.storage
+        with storage.exclusive_worker():
+            with self.assertRaisesRegex(RuntimeError, "Another Echo worker"):
+                with storage.exclusive_worker():
+                    self.fail("A second worker acquired the same directory")
+        with storage.exclusive_worker():
+            with storage.connect(write=True) as db:
+                storage.collect_unreferenced_uploads(db)
+            storage.sweep()
+        self.assertFalse(orphan.exists())
+        self.assertTrue(thumbnail.exists())
+
     def test_accepts_50_mb_original(self):
         library = self.library()
         asset = self.register(library)
@@ -199,6 +277,102 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(failed["error"]["details"]["asset_ids"], [asset])
         self.assertFalse((self.root / row["original"]).exists())
         self.assertFalse(self.app.state.worker.step())
+
+    def test_late_chunk_replay_restores_expired_recording(self):
+        library = self.library()
+        asset = self.register(library)
+        key = str(uuid4())
+        chunk = dict(kind="audio_chunk", recording_id="interrupted", index=0, duration_ms=1000)
+        self.assertEqual(self.upload(library, chunk, wav(), key=key).status_code, 200)
+        self.app.state.storage.sweep(now=int(time.time()) + 8 * 86400)
+        self.assertEqual(self.upload(library, chunk, wav(), key=key).status_code, 200)
+        finish = dict(kind="audio_finish", recording_id="interrupted", chunk_count=1,
+                      recorded_at=STAMP, binding_source="manual", asset_ids=[asset])
+        response = self.upload(library, finish)
+        self.assertEqual(response.status_code, 202, response.text)
+
+    def test_cleared_original_replay_requires_fresh_upload(self):
+        library = self.library()
+        asset = self.register(library)
+        key = str(uuid4())
+        meta = dict(kind="original", asset_id=asset, confirmed_at=STAMP)
+        data = photo()
+        self.assertEqual(self.upload(library, meta, data, key=key).status_code, 200)
+        self.assertEqual(self.write("DELETE", f"/libraries/{library}/originals").status_code, 204)
+        result = self.upload(library, meta, data, key=key)
+        self.assertEqual(result.status_code, 409, result.text)
+        self.assertEqual(result.json()["error"]["details"]["asset_ids"], [asset])
+        self.assertFalse(self.detail(library)["assets"][0]["original_ready"])
+        self.assertEqual(self.upload(library, meta, data).status_code, 200)
+
+    def test_missing_original_file_is_reported_and_can_be_reuploaded(self):
+        library = self.library()
+        asset = self.register(library)
+        self.bind_voice(library, [asset])
+        meta = dict(kind="original", asset_id=asset, confirmed_at=STAMP)
+        original = self.upload(library, meta, photo())
+        with self.app.state.storage.connect() as db:
+            file = db.execute("SELECT original FROM assets WHERE library_id=?", (library,)).fetchone()[0]
+        (self.root / file).unlink()
+        self.assertFalse(self.detail(library)["assets"][0]["original_ready"])
+        result = self.write("POST", f"/libraries/{library}/generations", json={"revision": original.json()["revision"]})
+        self.assertEqual(result.json()["error"]["details"]["asset_ids"], [asset])
+        self.assertEqual(self.upload(library, meta, photo()).status_code, 200)
+        self.assertTrue(self.detail(library)["assets"][0]["original_ready"])
+
+    def test_generation_keeps_the_asr_attempt_from_its_snapshot(self):
+        library = self.library()
+        asset = self.register(library)
+        voice_id = self.bind_voice(library, [asset], process=False)
+        original = self.upload(library, dict(kind="original", asset_id=asset, confirmed_at=STAMP), photo())
+        queued = self.write("POST", f"/libraries/{library}/generations", json={
+            "revision": original.json()["revision"],
+        })
+        self.assertEqual(queued.status_code, 202, queued.text)
+        self.asr.side_effect = [RuntimeError("offline"), {"clean_text": "补录内容", "timestamps_ms": [[0, 200]]}]
+        worker = self.app.state.worker
+        worker.renderer = Mock(side_effect=RuntimeError("Unexpected render"))
+        with self.assertLogs("uvicorn.error.echo.worker", "WARNING"):
+            worker.step()
+        self.assertEqual(self.upload(library, dict(kind="retry_asr", voice_id=voice_id)).status_code, 202)
+        with self.app.state.storage.connect(write=True) as db:
+            retry_job = db.execute(
+                "SELECT * FROM jobs WHERE library_id=? AND kind='asr' AND status='queued'", (library,)
+            ).fetchone()
+            db.execute("UPDATE jobs SET status='transcribing' WHERE id=?", (retry_job["id"],))
+        worker.transcribe(retry_job, voice_id)
+        with self.assertLogs("uvicorn.error.echo.worker", "WARNING"):
+            worker.step()
+        job = self.client.get(f"/api/v1/generations/{queued.json()['job_id']}").json()
+        self.assertEqual(job["error"]["code"], "ASR_FAILED")
+        worker.renderer.assert_not_called()
+        self.assertEqual(self.detail(library)["voices"][0]["clean_text"], "补录内容")
+
+    def test_clearing_originals_during_render_prevents_publish(self):
+        library = self.library()
+        assets = [self.register(library, index) for index in range(2)]
+        self.bind_voice(library, assets)
+        for index, asset in enumerate(assets):
+            original = self.upload(library, dict(kind="original", asset_id=asset, confirmed_at=STAMP), photo(index))
+            self.assertEqual(original.status_code, 200, original.text)
+        queued = self.write("POST", f"/libraries/{library}/generations", json={
+            "revision": original.json()["revision"],
+        }).json()
+
+        def clear_during_render(_journal, _sources, destination, _font):
+            self.assertEqual(self.write("DELETE", f"/libraries/{library}/originals").status_code, 204)
+            destination.mkdir()
+            (destination / "journal.png").touch()
+            return 2160, 2466
+
+        worker = self.app.state.worker
+        worker.renderer = Mock(side_effect=clear_during_render)
+        self.assertTrue(worker.step())
+        worker.renderer.assert_called_once()
+        job = self.client.get(f"/api/v1/generations/{queued['job_id']}").json()
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(set(job["error"]["details"]["asset_ids"]), set(assets))
+        self.assertFalse((self.root / "artifacts" / queued["job_id"]).exists())
 
     def test_complete_journal_share_and_clear(self):
         library = self.library("泉州 <三日>")
@@ -230,7 +404,9 @@ class ApiTests(unittest.TestCase):
         with Image.open(io.BytesIO(result.content)) as screenshot:
             self.assertEqual(screenshot.size, (2160, image["height_px"]))
         self.assertEqual(self.client.get(image["image_url"], headers=OTHER).status_code, 404)
-        shared = self.write("POST", f"/artifacts/{job}/shares", json={})
+        share_key = str(uuid4())
+        shares_path = f"/artifacts/{job}/shares"
+        shared = self.write("POST", shares_path, key=share_key, json={})
         self.assertEqual(shared.status_code, 201, shared.text)
         self.assertEqual(self.write("DELETE", f"/libraries/{library}/originals").status_code, 204)
         self.app.state.storage.sweep()
@@ -247,6 +423,8 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(share).status_code, 410)
         self.assertEqual(self.write("DELETE", f"/libraries/{library}").status_code, 204)
         self.assertEqual(self.client.get(share).status_code, 404)
+        self.assertEqual(self.write("POST", endpoint, json=body, key=key).status_code, 404)
+        self.assertEqual(self.write("POST", shares_path, key=share_key, json={}).status_code, 404)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import hmac
 import json
 import logging
 import secrets
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ from starlette.datastructures import Headers, UploadFile
 from starlette.exceptions import HTTPException
 from starlette.formparsers import MultiPartException
 
-from .catalog import Catalog, begin_generation, job_result, media_pipeline
+from .catalog import Catalog, begin_generation, get_library, job_result, media_pipeline
 from .ingest import (
     FILE_LIMITS,
     MAX_BODY,
@@ -111,12 +112,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app):
-        if background:
-            worker.start()
-        try:
+        if not background:
             yield
-        finally:
-            if background:
+            return
+        with storage.exclusive_worker():
+            worker.start()
+            try:
+                yield
+            finally:
                 await run_in_threadpool(worker.close)
 
     app = FastAPI(title="回声 Echo · Beta API", version="0.1", lifespan=lifespan)
@@ -144,6 +147,18 @@ def create_app(
     @app.exception_handler(ApiError)
     async def handle_api(request, exc):
         return error_response(exc, request.state.request_id)
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def handle_database(request, exc):
+        # Python 3.10 does not expose the SQLite result code on the exception.
+        code = getattr(exc, "sqlite_errorcode", 0)
+        sqlite_busy_or_locked = (code & 0xff) in {5, 6}
+        busy = sqlite_busy_or_locked or str(exc).startswith(
+            ("database is locked", "database table is locked", "database schema is locked")
+        )
+        if busy:
+            return error_response(ApiError(503, "SERVICE_BUSY", "存储繁忙，请稍后重试", True), request.state.request_id)
+        raise exc
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation(request, exc):
@@ -174,7 +189,7 @@ def create_app(
                     return owner, token
         raise ApiError(401, "UNAUTHENTICATED", "请提供有效凭证")
 
-    def write(owner, request, raw_key, body, operation):
+    def write(owner, request, raw_key, body, operation, *, replay=None):
         key = idempotency_key(raw_key)
         payload = digest(body)
         scope = (owner, request.method, request.url.path, key)
@@ -188,6 +203,8 @@ def create_app(
                     if previous["payload"] != payload:
                         raise ApiError(409, "IDEMPOTENCY_CONFLICT", "该幂等键已用于不同内容")
                     status, response = previous["status"], json.loads(previous["response"])
+                    if replay is not None:
+                        replay(db, created, response)
                 else:
                     status, response = operation(db, created)
                     db.execute(
@@ -208,7 +225,11 @@ def create_app(
 
     @router.post("/libraries", status_code=201)
     def create_library(request: Request, body: LibraryBody, user: Auth, key: Key = None):
-        return write(user[0], request, key, body.model_dump(), lambda db, _: catalog.create(db, user[0], body.name))
+        return write(
+            user[0], request, key, body.model_dump(),
+            lambda db, _: catalog.create(db, user[0], body.name),
+            replay=lambda db, _, previous: get_library(db, user[0], previous["id"]),
+        )
 
     @router.get("/libraries")
     def list_libraries(user: Auth, limit: Limit = 20, cursor: Cursor = None):
@@ -220,11 +241,16 @@ def create_app(
 
     def upload_file(request, owner, key, library_id, meta, source):
         body = meta.model_dump(mode="json")
-        if source is None:
+
+        def submit(payload, prepared):
             return write(
-                owner, request, key, body,
-                lambda db, created: uploads.apply(db, owner, library_id, meta, None, created),
+                owner, request, key, payload,
+                lambda db, created: uploads.apply(db, owner, library_id, meta, prepared, created),
+                replay=lambda db, created, _: uploads.replay(db, owner, library_id, meta, prepared, created),
             )
+
+        if source is None:
+            return submit(body, None)
         with temporary_path(storage.root / "staging") as temporary:
             file_digest = stage(source, temporary, FILE_LIMITS[meta.kind])
             prepared = {"path": temporary, "digest": file_digest}
@@ -232,10 +258,7 @@ def create_app(
                 prepared["frames"] = check_chunk(temporary, meta.duration_ms)
             else:
                 prepared["suffix"] = check_photo(temporary, thumbnail=meta.kind == "photo")
-            return write(
-                owner, request, key, {"meta": body, "file_digest": file_digest},
-                lambda db, created: uploads.apply(db, owner, library_id, meta, prepared, created),
-            )
+            return submit({"meta": body, "file_digest": file_digest}, prepared)
 
     @router.post(
         "/libraries/{library_id}/uploads", status_code=200,
@@ -281,7 +304,8 @@ def create_app(
     def generate(request: Request, library_id: str, body: GenerateBody, user: Auth, key: Key = None):
         return write(
             user[0], request, key, body.model_dump(),
-            lambda db, _: begin_generation(db, user[0], library_id, body.revision),
+            lambda db, _: begin_generation(db, storage, user[0], library_id, body.revision),
+            replay=lambda db, *_: get_library(db, user[0], library_id),
         )
 
     @router.get("/generations/{job_id}")
@@ -335,9 +359,12 @@ def create_app(
 
     @router.post("/artifacts/{artifact_id}/shares", status_code=201)
     def create_share(request: Request, artifact_id: str, body: ShareBody, user: Auth, key: Key = None):
-        def insert(db, _):
+        def require_artifact(db):
             if not db.execute(artifact_owner, (artifact_id, user[0])).fetchone():
                 raise not_found()
+
+        def insert(db, _):
+            require_artifact(db)
             token = secrets.token_urlsafe(32)
             expiry = int(time.time()) + 30 * 86400
             db.execute("INSERT INTO shares VALUES (?,?,?)", (token, artifact_id, expiry))
@@ -346,7 +373,10 @@ def create_app(
                 "expires_at": datetime.fromtimestamp(expiry, timezone.utc).isoformat(),
             }
 
-        return write(user[0], request, key, body.model_dump(), insert)
+        return write(
+            user[0], request, key, body.model_dump(), insert,
+            replay=lambda db, *_: require_artifact(db),
+        )
 
     def share_artifact(token):
         with storage.connect() as db:

@@ -1,13 +1,15 @@
 import json
+import logging
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import lru_cache
 from importlib import import_module
 
 from .protocol import ApiError, invalid, not_found, page
 from .storage import identifier, json_text
 
-PENDING_JOURNAL = "'queued','transcribing','selecting','rendering'"
+log = logging.getLogger("echo.catalog")
 
 
 def media_pipeline():
@@ -58,16 +60,27 @@ class Catalog:
         self.storage = storage
         self.pipeline = pipeline
         self.base = settings.public_url + "/api/v1"
+        self.thumbnail_scores = lru_cache(maxsize=2048)(self.analyze_thumbnail)
 
     def thumbnail(self, asset):
-        return f"{self.base}/thumb/{asset['photo_id']}" if asset["thumbnail"] else None
+        if asset["thumbnail"] and (self.storage.root / asset["thumbnail"]).is_file():
+            return f"{self.base}/thumb/{asset['photo_id']}"
+        return None
+
+    def analyze_thumbnail(self, relative):
+        try:
+            result = self.pipeline().analyze(self.storage.root / relative)
+        except (OSError, ValueError):
+            log.warning("Could not score thumbnail for search", exc_info=True)
+            return {}
+        return {"quality": result["quality"], "phash": result["phash"]}
 
     def summary(self, library, assets, voice_count):
         dates = sorted({timestamp(asset["captured_at"]).date().isoformat() for asset in assets})
         return {
             "id": library["id"], "name": library["name"], "created_at": library["created_at"],
             "date_range": [dates[0], dates[-1]] if dates else None,
-            "cover_url": next((self.thumbnail(a) for a in reversed(assets) if a["thumbnail"]), None),
+            "cover_url": next((url for a in reversed(assets) if (url := self.thumbnail(a))), None),
             "photo_count": len(assets), "voice_count": voice_count,
         }
 
@@ -97,13 +110,14 @@ class Catalog:
     def detail(self, owner, token, library_id, limit, cursor, focus):
         if cursor is not None and focus is not None:
             raise invalid("定位时不能同时传分页游标", "focus")
+        now = int(time.time())
         with self.storage.connect() as db:
             library = get_library(db, owner, library_id)
             assets = [
                 {
                     "id": row["photo_id"], "client_asset_id": row["client_asset_id"],
                     "captured_at": row["captured_at"], "thumbnail_url": self.thumbnail(row),
-                    "original_ready": bool(row["original"]), "size_bytes": row["size_bytes"],
+                    "original_ready": self.storage.original_available(row, now), "size_bytes": row["size_bytes"],
                     "burst_id": row["burst_id"],
                 }
                 for row in asset_rows(db, library_id)
@@ -117,7 +131,10 @@ class Catalog:
                 {
                     "id": voice["id"], "recorded_at": voice["recorded_at"], "asset_ids": voice["asset_ids"],
                     "binding_source": voice["binding_source"], "duration_ms": voice["duration_ms"],
-                    "audio_url": f"{self.base}/audio/{voice['id']}" if voice["audio"] else None,
+                    "audio_url": (
+                        f"{self.base}/audio/{voice['id']}"
+                        if voice["audio"] and (self.storage.root / voice["audio"]).is_file() else None
+                    ),
                     "status": voice["status"], "clean_text": voice["clean_text"],
                 }
                 for voice in voice_rows(db, library_id) if visible_ids.intersection(voice["asset_ids"])
@@ -134,15 +151,23 @@ class Catalog:
         if not query:
             raise invalid("请输入搜索关键词", "q")
         with self.storage.connect() as db:
-            snapshots = []
-            thumbnails = {}
-            for library in db.execute("SELECT * FROM libraries WHERE owner=?", (owner,)):
-                assets = []
-                for row in asset_rows(db, library["id"]):
-                    assets.append(p4_asset(row))
-                    thumbnails[(library["id"], row["photo_id"])] = self.thumbnail(row)
-                voices = [p4_voice(voice) for voice in voice_rows(db, library["id"]) if voice["status"] == "ready"]
-                snapshots.append(dict(id=library["id"], name=library["name"], assets=assets, voices=voices))
+            sources = [
+                (
+                    library, asset_rows(db, library["id"]),
+                    [p4_voice(voice) for voice in voice_rows(db, library["id"]) if voice["status"] == "ready"],
+                )
+                for library in db.execute("SELECT * FROM libraries WHERE owner=?", (owner,))
+            ]
+        snapshots = []
+        thumbnails = {}
+        for library, rows, voices in sources:
+            assets = []
+            for row in rows:
+                url = self.thumbnail(row)
+                attributes = self.thumbnail_scores(row["thumbnail"]) if url else {}
+                assets.append(p4_asset(row, **attributes))
+                thumbnails[(library["id"], row["photo_id"])] = url
+            snapshots.append({"id": library["id"], "name": library["name"], "assets": assets, "voices": voices})
         hits = self.pipeline().search(snapshots, query) if snapshots else []
         for hit in hits:
             for item in (hit, *hit["folded"]):
@@ -152,19 +177,10 @@ class Catalog:
 
     def clear(self, db, owner, library_id):
         get_library(db, owner, library_id)
-        error = ApiError(409, "MISSING_ORIGINALS", "云端原片已清除，请重新确认上传", True)
-        db.execute(
-            f"""UPDATE jobs SET status='failed', error=? WHERE kind='journal'
-                AND library_id=? AND status IN ({PENDING_JOURNAL})""",
-            (json_text(error.payload()), library_id),
-        )
-        self.storage.garbage(db, (row["original"] for row in asset_rows(db, library_id)))
-        if db.execute(
-            """UPDATE assets SET original=NULL, original_expires=NULL
-               WHERE library_id=? AND original IS NOT NULL""",
-            (library_id,),
-        ).rowcount:
-            touch(db, library_id)
+        originals = db.execute(
+            "SELECT photo_id,original FROM assets WHERE library_id=? AND original IS NOT NULL", (library_id,)
+        ).fetchall()
+        self.storage.retire_originals(db, library_id, originals, "云端原片已清除，请重新确认上传")
         return 204, None
 
     def delete(self, db, owner, library_id):
@@ -201,29 +217,34 @@ def enqueue(db, kind, library_id, payload):
     return job_id
 
 
-def begin_generation(db, owner, library_id, revision):
+def begin_generation(db, storage, owner, library_id, revision):
     library = get_library(db, owner, library_id)
     if revision != f"r{library['revision']}":
         raise ApiError(409, "REVISION_CONFLICT", "库内容已变化，请重新获取详情", True)
     assets = asset_rows(db, library_id)
-    voice_ids = [voice["id"] for voice in voice_rows(db, library_id) if voice["status"] in {"processing", "ready"}]
-    if not assets or not voice_ids:
+    voices = [voice for voice in voice_rows(db, library_id) if voice["status"] in {"processing", "ready"}]
+    if not assets or not voices:
         raise ApiError(422, "NO_SPEECH", "至少留一句声音")
-    missing = [row["photo_id"] for row in assets if not row["original"]]
+    now = int(time.time())
+    missing = [row["photo_id"] for row in assets if not storage.original_available(row, now)]
     if missing:
         raise ApiError(409, "MISSING_ORIGINALS", "生成前请先上传原片", True, {"asset_ids": missing})
+    active_asr = {
+        row["voice_id"]: row for row in db.execute(
+            """SELECT id,status,json_extract(payload,'$.voice_id') AS voice_id FROM jobs
+               WHERE library_id=? AND kind='asr' AND status IN ('queued','transcribing')""",
+            (library_id,),
+        )
+    }
+    pending = [active_asr[voice["id"]] for voice in voices if voice["status"] == "processing"]
     payload = {
         "name": library["name"],
         "assets": [dict(p4_asset(row), original=row["original"]) for row in assets],
-        "voice_ids": voice_ids,
+        "voice_ids": [voice["id"] for voice in voices],
+        "asr_jobs": {row["voice_id"]: row["id"] for row in pending},
     }
     job_id = enqueue(db, "journal", library_id, payload)
-    running = db.execute(
-        """SELECT json_extract(payload,'$.voice_id') AS voice_id FROM jobs
-           WHERE library_id=? AND kind='asr' AND status='transcribing'""",
-        (library_id,),
-    )
-    if any(row["voice_id"] in voice_ids for row in running):
+    if any(row["status"] == "transcribing" for row in pending):
         db.execute("UPDATE jobs SET status='transcribing',progress=20 WHERE id=?", (job_id,))
     return 202, {
         "job_id": job_id, "library_id": library_id, "status": "queued",

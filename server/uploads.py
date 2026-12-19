@@ -22,6 +22,17 @@ class Uploads:
             return self.original(db, library, meta, prepared, created)
         return self.retry(db, library_id, meta)
 
+    def replay(self, db, owner, library_id, meta, prepared, created):
+        library = get_library(db, owner, library_id)
+        if meta.kind == "photo" and prepared:
+            self.photo(db, library, meta, prepared, created)
+        elif meta.kind == "audio_chunk":
+            self.chunk(db, library_id, meta, prepared, created)
+        elif meta.kind == "original":
+            asset = self.get_original(db, library_id, meta.asset_id)
+            if not self.storage.original_available(asset, int(time.time())):
+                raise ApiError(409, "MISSING_ORIGINALS", "请重新确认上传原片", True, {"asset_ids": [meta.asset_id]})
+
     def photo(self, db, library, meta, prepared, created):
         library_id = library["id"]
         owner = library["owner"]
@@ -38,7 +49,7 @@ class Uploads:
         ).fetchone()
         photo_id = photo["id"] if photo else identifier()
         thumbnail = None
-        if prepared and (photo is None or photo["thumbnail"] is None):
+        if prepared and (not photo or not photo["thumbnail"] or not (self.storage.root / photo["thumbnail"]).is_file()):
             thumbnail = self.storage.store(prepared["path"], ".jpg", created)
         if photo is None:
             db.execute("INSERT INTO photos VALUES (?,?,?,?)", (photo_id, owner, meta.source_fingerprint, thumbnail))
@@ -66,11 +77,17 @@ class Uploads:
         key = (library_id, meta.recording_id)
         response = {"recording_id": meta.recording_id, "index": meta.index, "received": True}
         existing = db.execute(
-            "SELECT digest FROM chunks WHERE library_id=? AND recording_id=? AND idx=?", (*key, meta.index)
+            "SELECT digest,path FROM chunks WHERE library_id=? AND recording_id=? AND idx=?", (*key, meta.index)
         ).fetchone()
         if existing is not None:
             if existing["digest"] != prepared["digest"]:
                 raise ApiError(409, "IDEMPOTENCY_CONFLICT", "该分片编号已收到不同内容")
+            if existing["path"] and not (self.storage.root / existing["path"]).is_file():
+                path = self.storage.store(prepared["path"], ".wav", created)
+                db.execute(
+                    "UPDATE chunks SET path=? WHERE library_id=? AND recording_id=? AND idx=?",
+                    (path, *key, meta.index),
+                )
             db.execute("UPDATE recordings SET touched_at=? WHERE library_id=? AND id=?", (int(time.time()), *key))
             return 200, response
         if db.execute("SELECT 1 FROM voices WHERE library_id=? AND recording_id=?", key).fetchone():
@@ -97,7 +114,11 @@ class Uploads:
         chunks = db.execute(
             "SELECT idx,frames,path FROM chunks WHERE library_id=? AND recording_id=? ORDER BY idx", key
         ).fetchall()
-        received = {row["idx"] for row in chunks}
+        existing = db.execute("SELECT * FROM voices WHERE library_id=? AND recording_id=?", key).fetchone()
+        received = {
+            row["idx"] for row in chunks
+            if existing is not None or (row["path"] and (self.storage.root / row["path"]).is_file())
+        }
         missing = [idx for idx in range(meta.chunk_count) if idx not in received]
         if missing:
             raise ApiError(409, "MISSING_CHUNKS", "录音缺少分片", True, {
@@ -111,7 +132,6 @@ class Uploads:
             raise invalid("补录须为 1–60 秒", "chunk_count")
         if frames * 2 > (2**32 - 45):
             raise ApiError(413, "FILE_TOO_LARGE", "录音超出 WAV 文件容量")
-        existing = db.execute("SELECT * FROM voices WHERE library_id=? AND recording_id=?", key).fetchone()
         if existing is not None:
             bound = {row[0] for row in db.execute("SELECT asset_id FROM bindings WHERE voice_id=?", (existing["id"],))}
             if (timestamp(existing["recorded_at"]) != meta.recorded_at
@@ -137,19 +157,28 @@ class Uploads:
         touch(db, library_id)
         return 202, {"voice_id": voice_id, "status": "processing"}
 
-    def original(self, db, library, meta, prepared, created):
-        library_id = library["id"]
+    @staticmethod
+    def get_original(db, library_id, asset_id):
         asset = db.execute(
-            "SELECT original FROM assets WHERE library_id=? AND photo_id=?", (library_id, meta.asset_id)
+            "SELECT photo_id,original,original_expires FROM assets WHERE library_id=? AND photo_id=?",
+            (library_id, asset_id),
         ).fetchone()
         if asset is None:
             raise not_found()
+        return asset
+
+    def original(self, db, library, meta, prepared, created):
+        library_id = library["id"]
+        asset = self.get_original(db, library_id, meta.asset_id)
         revision = f"r{library['revision']}"
-        if not asset["original"]:
+        now = int(time.time())
+        if not self.storage.original_available(asset, now):
+            if asset["original"]:
+                self.storage.retire_originals(db, library_id, [asset], "本次生成的原片已失效，请重新生成")
             path = self.storage.store(prepared["path"], prepared["suffix"], created)
             db.execute(
                 "UPDATE assets SET original=?,original_expires=? WHERE library_id=? AND photo_id=?",
-                (path, int(time.time()) + 7 * 86400, library_id, meta.asset_id),
+                (path, now + 7 * 86400, library_id, meta.asset_id),
             )
             revision = touch(db, library_id)
         return 200, {"asset_id": meta.asset_id, "original_ready": True, "revision": revision}
