@@ -6,7 +6,21 @@ from pathlib import Path
 from . import generate_log, transcribe
 
 
-def evaluate(cases, folder):
+def _validate_ids(rows, label):
+    seen = set()
+    for index, row in enumerate(rows, 1):
+        value = row.get("case_id") if isinstance(row, dict) else None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{label}第 {index} 项 case_id 缺失或无效，必须是非空字符串")
+        key = value.strip()
+        if key in seen:
+            raise ValueError(f"{label}第 {index} 项 case_id 重复")
+        seen.add(key)
+
+
+def evaluate(cases, folder=Path(".")):
+    _validate_ids(cases.get("pairs", []), "配图案例")
+    _validate_ids(cases.get("recordings", []), "录音案例")
     matches, alignments = [], []
     for case in cases.get("pairs", []):
         if "image_paths" in case:
@@ -16,9 +30,9 @@ def evaluate(cases, folder):
                 if not path.is_relative_to(folder.resolve()) or not path.is_file():
                     raise ValueError("评测图片必须位于样本目录内")
                 paths[key] = path
-            trace = {}
-            journal = generate_log(case["library"], image_paths=paths, diagnostics=trace)
-            if not trace or any(row["cosine"] is None for row in trace.values()):
+            status = {}
+            journal = generate_log(case["library"], image_paths=paths, semantic_status=status)
+            if not status["semantic_used"] or status["fallback_reason"]:
                 raise ValueError("评测缺少模型或候选图片，无法验证图文匹配")
         else:
             journal = generate_log(case["library"])

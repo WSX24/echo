@@ -15,27 +15,36 @@ def score(photo, voice, selected, relevance=0.):
             + .20 * relevance)
 
 
-def generate_log(payload, *, image_paths=None, vectors=None, diagnostics=None):
+def generate_log(payload, *, image_paths=None, vectors=None, diagnostics=None,
+                 semantic_status=None):
     """Optional trusted images or precomputed features. Journal schema is unchanged."""
     lib = Library.model_validate(payload)
     photos = {a.id: a for a in lib.assets}
     voices = [v for v in lib.voices if v.clean_text.strip()]
     if not voices:
         raise ValueError("至少留一句声音")
-    from .semantic import image_vectors, similarities, relative_scores, log
-    cosines = {}
-    if image_paths or vectors:
-        try:
-            if vectors is None:
-                bound = {key for voice in voices for key in voice.asset_ids}
-                vectors = image_vectors({key: image_paths[key] for key in bound
-                                         if photos[key].quality and key in image_paths})
-            cosines = similarities(lib, vectors)
-        except Exception as exc:
-            log.warning("Semantic ranking unavailable (%s). Using base scores.", type(exc).__name__)
-    relevance = relative_scores(cosines)
+    from .semantic import SemanticUnavailable, image_vectors, similarities, relative_scores, log
     candidates = {v.id: [photos[i] for i in v.asset_ids if photos[i].quality]
                   for v in voices}
+    cosines = {}
+    reason = None
+    if image_paths or vectors:
+        bound = {a.id for group in candidates.values() for a in group}
+        try:
+            if not vectors:
+                vectors = image_vectors({key: image_paths[key] for key in bound if key in image_paths})
+            if not bound.intersection(vectors):
+                reason = "no_vectors"
+            else:
+                cosines = similarities(lib, vectors)
+                if not bound.issubset(vectors):
+                    reason = "incomplete_vectors"
+        except SemanticUnavailable:
+            log.warning("Semantic ranking unavailable", exc_info=True)
+            reason = "model_unavailable"
+    relevance = relative_scores(cosines)
+    if semantic_status is not None:
+        semantic_status.update(semantic_used=bool(relevance), fallback_reason=reason)
     # Reserve a primary image for constrained bindings before allocating extras.
     voices.sort(key=lambda v: (len(candidates[v.id]), v.binding_source != "manual",
                                v.recorded_at, v.id))

@@ -1,6 +1,6 @@
 # 回声 P4 素材处理 · Beta
 
-基线为 dev 的 18c0803、Issue #1、技术讨论 §4–7、§10.6 和操作手册 §3.7–3.8。
+基线为 dev 的 173f854、Issue #1、技术讨论 §4–7、§10.6 和操作手册 §3.7–3.8。
 该提交点没有 P3 源码或 log/data.json。这里新增一份可执行约定，供双方联调，尚待 P3 确认。
 P3 负责 HTTP、权限、SQLite、队列、文件生命周期和 HTML 渲染。P4 提供 Python 函数，不另开服务。
 
@@ -15,7 +15,7 @@ $py = (Resolve-Path media/.venv/Scripts/python.exe).Path
 & $py -X utf8 -m media generate media/example.json
 & $py -X utf8 -m media validate log/data.json
 & $py -X utf8 -m media search media/example.json --query 安静
-& $py -X utf8 -m unittest media.test_media media.test_ranking -v
+& $py -X utf8 -m unittest discover -s media -t . -v
 ```
 
 ## 模型交接清单
@@ -52,8 +52,22 @@ P3 从已授权库解析照片 ID 到本地文件，禁止从客户端接收磁�
 
 ```python
 from media import generate_log
-journal = generate_log(snapshot, image_paths=authorized_paths)
+status = {}
+journal = generate_log(snapshot, image_paths=authorized_paths, semantic_status=status)
 ```
+
+`semantic_status` 是可选的仅关键字参数。传入字典时，函数更新下表两个字段。状态独立于 Journal 和以 (voice_id, asset_id) 为键的 diagnostics 明细。
+
+| 情况 | semantic_used | fallback_reason |
+|---|---|---|
+| 未传 image_paths 和 vectors，或二者均为 None 或空映射 | false | null |
+| 可选依赖、权重、词表或加载失败 | false | model_unavailable |
+| 已请求但没有可用图片向量 | false | no_vectors |
+| 有向量但所有可评分组均不完整 | false | incomplete_vectors |
+| 有完整组实际参与评分，另有组缺向量 | true | incomplete_vectors |
+| 所有可评分组均已计算语义加分 | true | null |
+
+只统计原话非空且至少绑定一张质量分大于 0 的照片的组。单图读入或解码失败时，记录带堆栈的警告并跳过该图，其他完整组照常评分。模型不可用时记录带堆栈的警告，整次使用基础评分。意外编程错误继续抛给调用方。
 
 - 照片质量由清晰度、曝光和对比度按 55%、25%、20% 合成。旧库需要重新调用 analyze 更新 quality。测试页重新导入即可。
 - 同一条原话只比较已绑定且合格的照片。语义加分为 0.20 × exp((余弦相似度 − 组内最高值) / 0.04)，是组内相对分，不能当成匹配概率。
@@ -71,7 +85,22 @@ $env:MODELSCOPE_CACHE = "$PWD/media/.cache/modelscope"
 & $py -X utf8 -m media photo photo.jpg
 ```
 
+转写后的时间修正使用 10 毫秒音量帧，只在停顿或句尾调整结束点。对不超过 30 秒的短录音，若至少六个汉字后仅有一个拉丁字母，会再以 0.95 和 1.05 倍速识别。仅当两次给出相同汉字、前文和字数匹配时采用复核文字，保留原速时间轴。临时 WAV 在复核后清理。弱读、背景噪声和真实中英混读仍可能影响结果。
+
 ## P3 接入
+
+### 不加载模型的渲染样例
+
+[单库输入](p3/library.json) 与 [预期日志](p3/journal.json) 使用虚构数据。P3 可以先读取预期日志，将 a1、a2、a3 映射到测试库中三张不同的授权图片。仓库不包含私人照片。运行以下命令核对生成结果和结构。
+
+```powershell
+& $py -X utf8 -m media generate media/p3/library.json
+& $py -X utf8 -m media validate media/p3/journal.json
+```
+
+长图应显示标题“泉州两日”，共 2 天、3 张图、2 段语音。11 月 2 日 14:32 显示 a1 单图，11 月 3 日 09:02 按 a2、a3 顺序显示双图。按 voice_id 关联原话，图片顺序以 asset_ids 为准。当前仅验证 JSON 生成和校验，P3 模板就绪后还需比对真实长图与这两条记录。
+
+### 后端函数
 
 ```python
 from media import analyze, transcribe, generate_log, search, Journal
@@ -102,11 +131,50 @@ hits = search(authorized_snapshots, "安静")
 
 在 media/.cache 下放置 cases.json 和对应 WAV，运行
 `& $py -X utf8 -m media.evaluate media/.cache/cases.json`。
+旧评测文件需要迁移。给 `pairs` 和 `recordings` 每一项补上非空字符串 `case_id`，去掉首尾空白后在各自数组内必须唯一。缺失、类型错误、空白或重复都会在生成和转写前被拒绝。两组可以复用编号，同一照片库和语音、WAV 路径或文件内容允许用于多种标注。编号检查只防止同一文件内同一编号重复计数，无法证明样本独立。
+
+以下是格式示例，只有一组配图和一条录音，不能用于判定通过。
+
+```json
+{
+  "pairs": [{
+    "case_id": "photo-01",
+    "library": {
+      "id": "lib1", "name": "泉州三日",
+      "assets": [{"id":"a1","captured_at":"2026-11-02T14:32:00+08:00","quality":0.85,"fingerprint":"demo1","phash":"aa55aa55aa55aa55"}],
+      "voices": [{"id":"v1","recorded_at":"2026-11-02T14:31:57+08:00","asset_ids":["a1"],"binding_source":"auto","clean_text":"好"}]
+    },
+    "voice_id": "v1",
+    "acceptable_ids": ["a1"]
+  }],
+  "recordings": [{
+    "case_id": "audio-01",
+    "wav": "01.wav",
+    "spoken": "好",
+    "timestamps_ms": [[100, 340]]
+  }]
+}
+```
+
 顶层 pairs 数组的每项含 library（完整 example.json 对象）、voice_id 和 acceptable_ids（可接受的照片 ID 列表）。
 如需评测图文匹配，在对应 pair 加入 image_paths，按资产 ID 指向样本目录内的图片相对路径，并使用 analyze 更新质量分。此模式遇到模型或合格候选缺失会报错，以免把基础模式当作语义评测结果。
 recordings 数组每项含 wav（相对路径）、spoken（无标点、无空格的人工原文）和 timestamps_ms（逐字起止毫秒对）。
 每组所有入选图均需在可接受列表内。文字或时间戳数量不符记为 null，不能通过。
 仅在恰好 20 组配图和 10 条语音都满足上面的标准时返回 passed=true。请自行确保标注样本独立。
+
+## 真人录音与实拍选图回归（2026-12-19）
+
+| 检查 | 结果 | 门槛 |
+|---|---|---|
+| 普通话转写 | 10/10 条文字一致，164 字 | 忽略标点后整句一致 |
+| 逐字起止 | 164/164 字，10/10 句，最大误差 110 毫秒 | 每个起止点均小于 150 毫秒 |
+| Chinese-CLIP 选图 | 19/20 组 | 至少 14/20 |
+
+[逐字误差明细](alignment.md)。自动化测试共 37 项通过，其中原评审指定的两个模块包含 31 项。
+
+本机使用已缓存的 FunASR、Chinese-CLIP 权重和 media.evaluate。逐句最大误差（毫秒）依次为 60、110、100、50、90、60、60、60、90、60。第 5 条采用补录。录音按频谱预切后由录音人确认，修正代码时未修改人工标注。选图使用 31 张实拍图，每组 3 张候选，前 10 组来自转写，后 10 组使用拟写描述。第 20 组未命中，人工认可图被清晰度阈值排除。
+
+本批样本参与算法调整，且部分照片跨组复用。以上为本地回归结果，不能推断独立测试集准确率。原始照片、录音、标注和模型缓存均不入库。P3 真实渲染和 Android 真机联调尚未完成。
 
 ## 本机验证记录（2026-12-16）
 

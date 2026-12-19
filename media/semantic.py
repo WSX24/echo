@@ -1,6 +1,7 @@
 """Optional local Chinese-CLIP ranking. No network or model downloads at inference."""
 import hashlib
 import logging
+import pickle
 from functools import lru_cache
 from pathlib import Path
 from threading import RLock
@@ -15,8 +16,21 @@ _LOCK = RLock()
 log = logging.getLogger(__name__)
 
 
+class SemanticUnavailable(RuntimeError):
+    """Optional dependencies or the local checkpoint could not be loaded."""
+
+
 @lru_cache(maxsize=1)
 def _load():
+    try:
+        return _load_checkpoint()
+    except (ImportError, OSError, ValueError, RuntimeError, EOFError, pickle.UnpicklingError) as exc:
+        raise SemanticUnavailable("Chinese-CLIP unavailable") from exc
+
+
+def _load_checkpoint():
+    if not WEIGHTS.is_file() or not (ROOT / "vocab.txt").is_file():
+        raise FileNotFoundError("Chinese-CLIP weights or vocabulary missing")
     import torch
     from transformers import BertTokenizer, ChineseCLIPModel
 
@@ -42,7 +56,7 @@ def _unit(features):
 
 def image_vectors(paths):
     """Map asset IDs to normalized embeddings. Only pass trusted server paths."""
-    if not paths or not WEIGHTS.is_file():
+    if not paths:
         return {}
     with _LOCK:
         torch, _, model = _load()
@@ -51,11 +65,15 @@ def image_vectors(paths):
         for start in range(0, len(items), 4):
             batch = {}
             for key, path in items[start:start + 4]:
-                buf = np.fromfile(path, np.uint8)
-                img = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size else None
-                if img is None:
+                try:
+                    buf = np.fromfile(path, np.uint8)
+                    img = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size else None
+                    if img is None:
+                        raise OSError("Image decoding failed")
+                    img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_AREA)
+                except (OSError, cv2.error):
+                    log.warning("Cannot read image for asset %s", key, exc_info=True)
                     continue
-                img = cv2.resize(img, (224, 224), interpolation=cv2.INTER_AREA)
                 rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB) / 255.
                 batch[key] = ((rgb - [.48145466, .4578275, .40821073]) /
                               [.26862954, .26130258, .27577711]).transpose(2, 0, 1)

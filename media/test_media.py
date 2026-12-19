@@ -129,14 +129,39 @@ class ContractTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 transcribe(path)
 
+    def test_invalid_case_ids_stop_all_work(self):
+        from unittest.mock import patch
+        from media.evaluate import evaluate
+        for field, label in (("pairs", "配图案例"), ("recordings", "录音案例")):
+            for row, reason in [({}, "缺失"), ({"case_id": "  "}, "缺失"),
+                                ({"case_id": 1}, "缺失"), ({"case_id": None}, "缺失"),
+                                ({"case_id": " 0 "}, "重复")]:
+                cases = dict(pairs=[dict(case_id=str(i)) for i in range(20)],
+                             recordings=[dict(case_id=str(i)) for i in range(10)])
+                cases[field][-1] = row
+                with self.subTest(field=field, row=row), patch("media.evaluate.generate_log") as gen, \
+                        patch("media.evaluate.transcribe") as asr:
+                    with self.assertRaisesRegex(ValueError, label + ".*" + reason):
+                        evaluate(cases, ROOT)
+                    gen.assert_not_called()
+                    asr.assert_not_called()
+
     def test_evaluation(self):
         from unittest.mock import patch
         from media.evaluate import evaluate
-        cases = dict(pairs=[dict(library=self.lib, voice_id="v1", acceptable_ids=["a1"])] * 20,
-                     recordings=[dict(wav="demo.wav", spoken="好", timestamps_ms=[[0, 200]])] * 10)
-        self.assertFalse(evaluate({}, ROOT)["passed"])
+        cases = dict(
+            pairs=[dict(case_id=str(i), library=self.lib, voice_id="v1", acceptable_ids=["a1"])
+                   for i in range(20)],
+            recordings=[dict(case_id=str(i), wav="demo.wav", spoken="好", timestamps_ms=[[0, 200]])
+                        for i in range(10)])
+        self.assertFalse(evaluate({})["passed"])
         with patch("media.evaluate.transcribe") as asr:
             asr.return_value = dict(clean_text="好。", timestamps_ms=[[0, 349]])
+            for case in cases["pairs"][14:]:
+                case["acceptable_ids"] = ["other"]
             self.assertTrue(evaluate(cases, ROOT)["passed"])
+            cases["pairs"][13]["acceptable_ids"] = ["other"]
+            self.assertFalse(evaluate(cases, ROOT)["passed"])
+            cases["pairs"][13]["acceptable_ids"] = ["a1"]
             asr.return_value = dict(clean_text="好。", timestamps_ms=[[0, 350]])
             self.assertFalse(evaluate(cases, ROOT)["passed"])
