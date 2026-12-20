@@ -78,6 +78,8 @@ class RequestLimits:
             message = await receive()
             received += len(message.get("body", b""))
             if received > limit:
+                # Body parsing can wrap a receive error in HTTPException(400).
+                scope.setdefault("state", {})["body_limit_exceeded"] = True
                 if is_upload:
                     raise MultiPartException(BODY_TOO_LARGE)
                 raise ApiError(413, "FILE_TOO_LARGE", "请求超过大小限制")
@@ -116,6 +118,7 @@ def create_app(
             yield
             return
         with storage.exclusive_worker():
+            pipeline()
             worker.start()
             try:
                 yield
@@ -127,6 +130,10 @@ def create_app(
     app.state.storage = storage
     router = APIRouter(prefix="/api/v1")
     bearer = HTTPBearer(auto_error=False)
+
+    # Run the limiter inside the response middleware, so the multipart parser sees
+    # MultiPartException directly and can close its temporary files.
+    app.add_middleware(RequestLimits)
 
     @app.middleware("http")
     async def response_headers(request, call_next):
@@ -141,8 +148,6 @@ def create_app(
             response.headers.setdefault("Cache-Control", "no-store")
             response.headers.setdefault("X-Content-Type-Options", "nosniff")
         return response
-
-    app.add_middleware(RequestLimits)
 
     @app.exception_handler(ApiError)
     async def handle_api(request, exc):
@@ -168,7 +173,11 @@ def create_app(
 
     @app.exception_handler(HTTPException)
     async def handle_http(request, exc):
-        if exc.detail == BODY_TOO_LARGE:
+        oversized_form_field = (
+            exc.status_code == 400 and request.url.path.endswith("/uploads")
+            and exc.detail == f"Part exceeded maximum size of {MAX_META // 1024}KB."
+        )
+        if getattr(request.state, "body_limit_exceeded", False) or oversized_form_field:
             error = ApiError(413, "FILE_TOO_LARGE", "请求超过大小限制")
         elif exc.status_code == 404:
             error = not_found()
@@ -189,16 +198,21 @@ def create_app(
                     return owner, token
         raise ApiError(401, "UNAUTHENTICATED", "请提供有效凭证")
 
+    def write_scope(owner, request, key):
+        return owner, request.method, request.url.path, idempotency_key(key)
+
+    def previous_write(db, scope):
+        return db.execute(
+            "SELECT * FROM idempotency WHERE owner=? AND method=? AND path=? AND key=?", scope
+        ).fetchone()
+
     def write(owner, request, raw_key, body, operation, *, replay=None):
-        key = idempotency_key(raw_key)
         payload = digest(body)
-        scope = (owner, request.method, request.url.path, key)
+        scope = write_scope(owner, request, raw_key)
         created = []
         try:
             with storage.connect(write=True) as db:
-                previous = db.execute(
-                    "SELECT * FROM idempotency WHERE owner=? AND method=? AND path=? AND key=?", scope
-                ).fetchone()
+                previous = previous_write(db, scope)
                 if previous:
                     if previous["payload"] != payload:
                         raise ApiError(409, "IDEMPOTENCY_CONFLICT", "该幂等键已用于不同内容")
@@ -250,6 +264,13 @@ def create_app(
             )
 
         if source is None:
+            if meta.kind == "audio_finish":
+                with storage.connect() as db:
+                    previous = previous_write(db, write_scope(owner, request, key))
+                if previous is None:
+                    with temporary_path(storage.root / "staging") as temporary:
+                        prepared = uploads.prepare_finish(owner, library_id, meta, temporary)
+                        return submit(body, prepared)
             return submit(body, None)
         with temporary_path(storage.root / "staging") as temporary:
             file_digest = stage(source, temporary, FILE_LIMITS[meta.kind])

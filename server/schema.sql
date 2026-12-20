@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS assets (
     PRIMARY KEY (library_id, photo_id),
     UNIQUE (library_id, client_asset_id)
 );
+CREATE INDEX IF NOT EXISTS asset_photo ON assets(photo_id);
 CREATE TABLE IF NOT EXISTS asset_aliases (
     library_id TEXT NOT NULL,
     client_asset_id TEXT NOT NULL,

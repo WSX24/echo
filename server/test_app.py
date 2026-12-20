@@ -1,13 +1,17 @@
 import io
 import json
+import os
 import random
 import sqlite3
 import time
 import unittest
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
@@ -18,6 +22,8 @@ from PIL import Image
 
 from .app import create_app
 from .catalog import media_pipeline
+from .ingest import MAX_META, combine_audio
+from .render import render_journal
 from .storage import Settings
 from .worker import validate_journal
 
@@ -80,14 +86,36 @@ class ApiTests(unittest.TestCase):
             analyze=real.analyze, search=real.search, generate_log=real.generate_log,
             Library=real.Library, Journal=real.Journal, transcribe=self.asr,
         )
+        self.settings = Settings(self.root, "http://testserver", {"alice": "a" * 40, "bob": "b" * 40})
         self.app = create_app(
-            Settings(self.root, "http://testserver", {"alice": "a" * 40, "bob": "b" * 40}),
-            pipeline=lambda: self.pipeline, background=False,
+            self.settings, pipeline=lambda: self.pipeline, background=False,
         )
         self.client = TestClient(self.app)
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
         self.client.headers["Authorization"] = "Bearer " + "a" * 40
+
+    @contextmanager
+    def running_worker(self, pipeline, renderer=render_journal):
+        app = create_app(self.settings, pipeline=pipeline, renderer=renderer)
+        original_client = self.client
+        with TestClient(app, headers={"Authorization": original_client.headers["Authorization"]}) as active:
+            self.client = active
+            try:
+                yield app.state.worker
+            finally:
+                self.client = original_client
+
+    def wait_for_generation(self, job_id, timeout):
+        endpoint = f"/api/v1/generations/{job_id}"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            result = self.client.get(endpoint).raise_for_status().json()
+            if result["status"] in {"completed", "failed"}:
+                self.assertEqual(result["status"], "completed", result)
+                return result
+            time.sleep(0.25)
+        self.fail(f"Generation {job_id} did not reach a terminal state")
 
     def write(self, method, endpoint, *, key=None, **options):
         return self.client.request(method, "/api/v1" + endpoint, headers={
@@ -181,6 +209,189 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(audio.readframes(28_800), b"\x02\x00" * 28_800)
         self.assertEqual(self.client.get(f"{endpoint}/audio/{voice_id}", headers=OTHER).status_code, 404)
         self.assertEqual(self.upload(library, finish).json()["voice_id"], voice_id)
+
+    def test_chunked_body_limits_are_reported_as_413(self):
+        library = self.library()
+        headers = {"Idempotency-Key": str(uuid4()), "Transfer-Encoding": "chunked"}
+        result = self.client.post(
+            f"/api/v1/libraries/{library}/generations",
+            headers={**headers, "Content-Type": "application/json"},
+            content=iter((b'{"revision":"', b"x" * MAX_META, b'"}')),
+        )
+        self.assertEqual(result.status_code, 413, result.text)
+        self.assertEqual(result.json()["error"]["code"], "FILE_TOO_LARGE")
+        self.assertIn("X-Request-ID", result.headers)
+
+        multipart = (
+            b'--echo-test\r\nContent-Disposition: form-data; name="meta"\r\n'
+            b'Content-Type: application/json\r\n\r\n{"kind":"audio_chunk"}\r\n'
+            b'--echo-test\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n'
+            b'Content-Type: audio/wav\r\n\r\n'
+        )
+        with patch("server.app.MAX_BODY", 2048):
+            result = self.client.post(
+                f"/api/v1/libraries/{library}/uploads",
+                headers={**headers, "Content-Type": "multipart/form-data; boundary=echo-test"},
+                content=iter((multipart, b"x" * 2048, b"\r\n--echo-test--\r\n")),
+            )
+        self.assertEqual(result.status_code, 413, result.text)
+        self.assertEqual(result.json()["error"]["code"], "FILE_TOO_LARGE")
+
+        meta_only = (
+            b'--echo-test\r\nContent-Disposition: form-data; name="meta"\r\n'
+            b'Content-Type: application/json\r\n\r\n'
+        )
+        result = self.client.post(
+            f"/api/v1/libraries/{library}/uploads",
+            headers={**headers, "Content-Type": "multipart/form-data; boundary=echo-test"},
+            content=iter((meta_only, b"x" * (MAX_META + 1), b"\r\n--echo-test--\r\n")),
+        )
+        self.assertEqual(result.status_code, 413, result.text)
+        self.assertEqual(result.json()["error"]["code"], "FILE_TOO_LARGE")
+
+    def test_writes_and_concurrent_retries_during_audio_merge(self):
+        library = self.library()
+        asset = self.register(library)
+        chunk = dict(kind="audio_chunk", recording_id="long", index=0, duration_ms=1000)
+        self.assertEqual(self.upload(library, chunk, wav()).status_code, 200)
+        finish = dict(kind="audio_finish", recording_id="long", chunk_count=1, recorded_at=STAMP,
+                      binding_source="auto", asset_ids=[asset])
+        merging = Event()
+        retry_merging = Event()
+        release = Event()
+
+        def pause_merge(destination, parts):
+            if merging.is_set():
+                retry_merging.set()
+            merging.set()
+            if not release.wait(10):
+                raise TimeoutError("Test did not release WAV merge")
+            combine_audio(destination, parts)
+
+        with patch("server.uploads.combine_audio", side_effect=pause_merge), ThreadPoolExecutor(3) as pool:
+            first = pool.submit(self.upload, library, finish)
+            try:
+                self.assertTrue(merging.wait(4))
+                unrelated = pool.submit(self.library, "合并期间写入另一库")
+                self.assertTrue(unrelated.result(timeout=4))
+                retry = pool.submit(self.upload, library, finish)
+                self.assertTrue(retry_merging.wait(4))
+            finally:
+                release.set()
+            original = first.result(timeout=8)
+            repeated = retry.result(timeout=8)
+        self.assertEqual(original.status_code, 202, original.text)
+        self.assertEqual(repeated.json()["voice_id"], original.json()["voice_id"])
+        with self.app.state.storage.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM voices WHERE library_id=?", (library,)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs WHERE library_id=?", (library,)).fetchone()[0], 1)
+        self.assertEqual(list((self.root / "staging").iterdir()), [])
+
+    def test_background_worker_recovers_interrupted_asr_and_generation(self):
+        library = self.library()
+        asset = self.register(library)
+        self.bind_voice(library, [asset], process=False)
+        original = self.upload(library, dict(kind="original", asset_id=asset, confirmed_at=STAMP), photo())
+        self.assertEqual(original.status_code, 200)
+        created = self.write("POST", f"/libraries/{library}/generations", json={"revision": original.json()["revision"]})
+        self.assertEqual(created.status_code, 202)
+        job_id = created.json()["job_id"]
+        self.assertEqual(self.app.state.worker.claim()["kind"], "asr")
+        self.assertEqual(self.client.get(f"/api/v1/generations/{job_id}").json()["status"], "transcribing")
+        self.asr.assert_not_called()
+        staging = self.root / "staging" / "interrupted.wav"
+        staging.write_bytes(b"incomplete file left by previous process")
+
+        def test_render(_journal, _photos, destination, _font):
+            destination.mkdir()
+            Image.new("RGB", (2160, 12)).save(destination / "journal.png")
+            return 2160, 12
+
+        renderer = Mock(side_effect=test_render)
+        with self.running_worker(lambda: self.pipeline, renderer) as resumed:
+            self.assertTrue(resumed.thread.is_alive())
+            self.assertTrue(resumed.maintenance.is_alive())
+            result = self.wait_for_generation(job_id, timeout=10)
+            self.assertEqual(self.client.get(result["result"]["image_url"]).status_code, 200)
+        self.assertFalse(resumed.thread.is_alive())
+        self.assertFalse(resumed.maintenance.is_alive())
+        self.assertFalse(staging.exists())
+        self.asr.assert_called_once()
+        renderer.assert_called_once()
+
+        with self.running_worker(lambda: self.pipeline, renderer):
+            self.assertEqual(self.wait_for_generation(job_id, timeout=3), result)
+        self.asr.assert_called_once()
+        renderer.assert_called_once()
+
+    @unittest.skipUnless(
+        all(os.environ.get(name) for name in ("ECHO_TEST_ASR_WAV", "ECHO_TEST_ASR_IMAGE", "ECHO_TEST_ASR_QUERY")),
+        "Set ECHO_TEST_ASR_WAV, ECHO_TEST_ASR_IMAGE and ECHO_TEST_ASR_QUERY to run the real ASR smoke test",
+    )
+    def test_real_asr_from_reassembled_wav(self):
+        library = self.library("真实转写联调")
+        asset = self.register(library)
+        pcm_parts = []
+        with wave.open(os.environ["ECHO_TEST_ASR_WAV"], "rb") as source:
+            self.assertEqual((source.getnchannels(), source.getsampwidth(), source.getframerate()), (1, 2, 16000))
+            while frames := source.readframes(28_800):
+                pcm_parts.append(frames)
+        self.assertGreater(len(pcm_parts), 1)
+        for index, pcm in reversed(list(enumerate(pcm_parts))):
+            buffer = io.BytesIO()
+            with wave.open(buffer, "wb") as part:
+                part.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                part.writeframes(pcm)
+            result = self.upload(library, dict(kind="audio_chunk", recording_id="real-asr", index=index,
+                                               duration_ms=max(1, round(len(pcm) / 32))), buffer.getvalue())
+            self.assertEqual(result.status_code, 200, result.text)
+        finish = self.upload(library, dict(kind="audio_finish", recording_id="real-asr", chunk_count=len(pcm_parts),
+                                           recorded_at=STAMP, binding_source="auto", asset_ids=[asset]))
+        self.assertEqual(finish.status_code, 202, finish.text)
+        original = self.upload(library, dict(kind="original", asset_id=asset, confirmed_at=STAMP),
+                               Path(os.environ["ECHO_TEST_ASR_IMAGE"]).read_bytes())
+        self.assertEqual(original.status_code, 200, original.text)
+        queued = self.write("POST", f"/libraries/{library}/generations", json={"revision": original.json()["revision"]})
+        self.assertEqual(queued.status_code, 202, queued.text)
+
+        if font := os.environ.get("ECHO_FONT"):
+            self.settings.font = Path(font).resolve(strict=True)
+        with self.running_worker(media_pipeline):
+            completed = self.wait_for_generation(queued.json()["job_id"], timeout=180)
+            detail = self.detail(library)
+            voice = detail["voices"][0]
+            query = os.environ["ECHO_TEST_ASR_QUERY"]
+            self.assertIn(query, voice["clean_text"])
+            with wave.open(io.BytesIO(self.client.get(voice["audio_url"]).raise_for_status().content), "rb") as audio:
+                self.assertEqual(audio.readframes(audio.getnframes()), b"".join(pcm_parts))
+            results = self.client.get("/api/v1/search", params={"q": query}).raise_for_status().json()
+            self.assertEqual(results["items"][0]["asset_id"], asset)
+            screenshot = self.client.get(completed["result"]["image_url"]).raise_for_status().content
+            with Image.open(io.BytesIO(screenshot)) as image:
+                self.assertEqual(image.width, 2160)
+
+    def test_thumbnail_is_collected_after_the_last_library_is_deleted(self):
+        first, second = self.library("使用同一照片一"), self.library("使用同一照片二")
+        asset = self.register(first, data=photo())
+        self.assertEqual(self.register(second), asset)
+        storage = self.app.state.storage
+        with storage.connect() as db:
+            previous = db.execute("SELECT thumbnail FROM photos WHERE id=?", (asset,)).fetchone()[0]
+        self.assertIn("image/jpeg", self.client.get(f"/api/v1/thumb/{asset}").headers["Content-Type"])
+        (self.root / previous).unlink()
+        self.assertEqual(self.register(second, data=photo()), asset)
+        with storage.connect() as db:
+            replacement = db.execute("SELECT thumbnail FROM photos WHERE id=?", (asset,)).fetchone()[0]
+            self.assertNotEqual(previous, replacement)
+            self.assertIsNotNone(db.execute("SELECT 1 FROM garbage WHERE path=?", (previous,)).fetchone())
+        self.assertEqual(self.write("DELETE", f"/libraries/{first}").status_code, 204)
+        storage.sweep()
+        self.assertTrue((self.root / replacement).is_file())
+        self.assertEqual(self.write("DELETE", f"/libraries/{second}").status_code, 204)
+        storage.sweep()
+        self.assertFalse((self.root / replacement).exists())
+        with storage.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM photos WHERE id=?", (asset,)).fetchone())
 
     def test_search_folds_and_respects_library_access(self):
         library = self.library()

@@ -1,7 +1,7 @@
 import time
 
 from .catalog import enqueue, get_library, timestamp, touch
-from .ingest import combine_audio, duration_ms, temporary_path
+from .ingest import SAMPLE_RATE, combine_audio, duration_ms
 from .protocol import ApiError, invalid, not_found
 from .storage import identifier
 
@@ -17,7 +17,7 @@ class Uploads:
         if meta.kind == "audio_chunk":
             return self.chunk(db, library_id, meta, prepared, created)
         if meta.kind == "audio_finish":
-            return self.finish(db, library_id, meta, created)
+            return self.finish(db, library_id, meta, prepared, created)
         if meta.kind == "original":
             return self.original(db, library, meta, prepared, created)
         return self.retry(db, library_id, meta)
@@ -55,6 +55,7 @@ class Uploads:
             db.execute("INSERT INTO photos VALUES (?,?,?,?)", (photo_id, owner, meta.source_fingerprint, thumbnail))
         elif thumbnail:
             db.execute("UPDATE photos SET thumbnail=? WHERE id=?", (thumbnail, photo_id))
+            self.storage.garbage(db, (photo["thumbnail"],))
             db.execute(
                 """UPDATE libraries SET revision=revision+1 WHERE id IN
                    (SELECT library_id FROM assets WHERE photo_id=?)""",
@@ -104,7 +105,7 @@ class Uploads:
         )
         return 200, response
 
-    def finish(self, db, library_id, meta, created):
+    def finish_snapshot(self, db, library_id, meta, *, check_files=False):
         key = (library_id, meta.recording_id)
         if meta.binding_source == "manual" and len(meta.asset_ids) != 1:
             raise invalid("补录须绑定一张照片", "asset_ids")
@@ -112,12 +113,12 @@ class Uploads:
         if not set(meta.asset_ids) <= valid_assets:
             raise invalid("录音只能绑定本库照片", "asset_ids")
         chunks = db.execute(
-            "SELECT idx,frames,path FROM chunks WHERE library_id=? AND recording_id=? ORDER BY idx", key
+            "SELECT idx,digest,frames,path FROM chunks WHERE library_id=? AND recording_id=? ORDER BY idx", key
         ).fetchall()
         existing = db.execute("SELECT * FROM voices WHERE library_id=? AND recording_id=?", key).fetchone()
         received = {
             row["idx"] for row in chunks
-            if existing is not None or (row["path"] and (self.storage.root / row["path"]).is_file())
+            if existing is not None or (row["path"] and (not check_files or (self.storage.root / row["path"]).is_file()))
         }
         missing = [idx for idx in range(meta.chunk_count) if idx not in received]
         if missing:
@@ -128,7 +129,7 @@ class Uploads:
             raise invalid("分片总数与已上传分片不符", "chunk_count")
         frames = sum(row["frames"] for row in chunks)
         duration = duration_ms(frames)
-        if meta.binding_source == "manual" and not 1000 <= duration <= 60_000:
+        if meta.binding_source == "manual" and not SAMPLE_RATE <= frames <= 60 * SAMPLE_RATE:
             raise invalid("补录须为 1–60 秒", "chunk_count")
         if frames * 2 > (2**32 - 45):
             raise ApiError(413, "FILE_TOO_LARGE", "录音超出 WAV 文件容量")
@@ -137,11 +138,37 @@ class Uploads:
             if (timestamp(existing["recorded_at"]) != meta.recorded_at
                     or existing["binding_source"] != meta.binding_source or bound != set(meta.asset_ids)):
                 raise ApiError(409, "IDEMPOTENCY_CONFLICT", "该录音已用其他参数提交")
-            return 202, {"voice_id": existing["id"], "status": existing["status"]}
+            return chunks, duration, {"voice_id": existing["id"], "status": existing["status"]}
+        return chunks, duration, None
 
-        with temporary_path(self.storage.root / "staging") as audio:
-            combine_audio(audio, (self.storage.root / row["path"] for row in chunks))
-            stored = self.storage.store(audio, ".wav", created)
+    def prepare_finish(self, owner, library_id, meta, destination):
+        with self.storage.connect() as db:
+            get_library(db, owner, library_id)
+            chunks, _, existing = self.finish_snapshot(db, library_id, meta)
+        if existing is not None:
+            return None
+        try:
+            parts = ((self.storage.root / row["path"], row["frames"]) for row in chunks)
+            combine_audio(destination, parts)
+        except FileNotFoundError:
+            # A concurrent finish or the sweeper can retire the files while the copy runs.
+            with self.storage.connect() as db:
+                get_library(db, owner, library_id)
+                _, _, existing = self.finish_snapshot(db, library_id, meta, check_files=True)
+            if existing is not None:
+                return None
+            raise ApiError(503, "SERVICE_BUSY", "录音分片已更新，请重试结束录音", True) from None
+        return destination, [tuple(row) for row in chunks]
+
+    def finish(self, db, library_id, meta, prepared, created):
+        chunks, duration, existing = self.finish_snapshot(db, library_id, meta)
+        if existing is not None:
+            return 202, existing
+        # Commit only if the ordered indexes, digests, frame counts and paths still match the copy.
+        if prepared is None or prepared[1] != [tuple(row) for row in chunks]:
+            raise ApiError(503, "SERVICE_BUSY", "录音分片已更新，请重试结束录音", True)
+        stored = self.storage.store(prepared[0], ".wav", created)
+        key = (library_id, meta.recording_id)
         voice_id = identifier()
         db.execute(
             """INSERT INTO voices(id,library_id,recording_id,recorded_at,binding_source,duration_ms,audio,status)

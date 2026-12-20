@@ -151,6 +151,13 @@ class Storage:
     def sweep(self, now=None):
         now = int(time.time()) if now is None else now
         with self.connect(write=True) as db:
+            unreferenced = db.execute(
+                """DELETE FROM photos WHERE NOT EXISTS (
+                       SELECT 1 FROM assets WHERE assets.photo_id=photos.id
+                   ) RETURNING thumbnail"""
+            ).fetchall()
+            self.garbage(db, (row["thumbnail"] for row in unreferenced))
+
             expired = {}
             for row in db.execute(
                 "SELECT library_id,photo_id,original FROM assets WHERE original_expires<=?", (now,),

@@ -4,20 +4,26 @@
 
 ## 本地启动
 
-在仓库根目录用 PowerShell 执行。应用依赖 P4 的 `media` 包。P4 合入前可把团队分支检出到独立工作树，并通过 `PYTHONPATH` 接入。
+在仓库根目录用 PowerShell 执行。应用启动时检查 P4 的 `media` 包是否可用。仓库中已有 `media` 时直接使用同仓库版本。P4 合入前可临时通过独立工作树接入。
 
 ```powershell
-git worktree add --detach ../echo-p4 origin/feature/1-p4-media
-$p4 = (Resolve-Path ../echo-p4).Path
-$env:PYTHONPATH = $p4
+$mediaDir = Join-Path $PWD 'media'
+if (-not (Test-Path -LiteralPath (Join-Path $mediaDir 'pyproject.toml'))) {
+    if (-not (Test-Path -LiteralPath '../echo-p4/media/pyproject.toml')) {
+        git worktree add --detach ../echo-p4 origin/feature/1-p4-media
+    }
+    $p4 = (Resolve-Path ../echo-p4).Path
+    $env:PYTHONPATH = $p4
+    $mediaDir = Join-Path $p4 'media'
+}
 uv venv --python 3.10 .venv
 $py = (Resolve-Path .venv/Scripts/python.exe).Path
-uv pip install --python $py -r server/requirements.txt -r "$p4/media/pyproject.toml" --extra asr
+uv pip install --python $py -r server/requirements.txt -r "$mediaDir/pyproject.toml" --extra asr
 $env:PLAYWRIGHT_BROWSERS_PATH = "$PWD/.echo-data/browser"
 & $py -m playwright install chromium --only-shell
 ```
 
-P4 已合入时可直接用本仓库的 `media/pyproject.toml`，并省略 `PYTHONPATH`。Linux 使用虚拟环境下的 `bin/python`，可在安装 Chromium 时加 `--with-deps`。首轮转写从 ModelScope 下载模型，后续复用 `MODELSCOPE_CACHE`。部署前可按 [P4 运行说明](../media/README.md)先跑一条 PCM16 WAV 预热模型。
+Linux 使用虚拟环境下的 `bin/python`，可在安装 Chromium 时加 `--with-deps`。首轮转写从 ModelScope 下载模型，后续复用 `MODELSCOPE_CACHE`。部署前可按 P4 工作树中 `media/README.md` 的方法用一条 PCM16 WAV 预热 ASR。
 
 ```powershell
 $env:ECHO_DATA_DIR = "$PWD/.echo-data"
@@ -39,7 +45,18 @@ $env:ECHO_FONT = 'C:/Windows/Fonts/NotoSansSC-VF.ttf'
 3. 确认后上传原片，取最新 `revision`，发起生成并轮询进度。完成后用鉴权请求下载 PNG。
 4. 用户复制链接时调用 `POST /api/v1/artifacts/{artifact_id}/shares`。浏览器打开返回的 URL 时无需 Bearer 凭证，链接有效期为 30 天。
 
-手动清除原片时，仍在排队或处理的生成任务进入 `failed`，已生成作品可继续访问。完成渲染后自动清理原片，重生成保留此前作品。未完成录音分片和未渲染的原片上传保留 7 天。音频、缩略图和产物有各自的生命周期。
+## 存储保留
+
+| 数据 | 保留与回收 |
+| --- | --- |
+| 原片 | 上传后最长保留 7 天。成功生成后以首次成功时间为准，于 24 小时内自动清理。手动清除会使引用相应原片的未完成任务进入 `failed`，已生成作品可继续访问。 |
+| 录音分片与音频 | 未完成分片在连续 7 天没有接收分片后清理。合并成功后回收分片文件，保留合成 WAV 和已接收分片的校验信息，随库删除。 |
+| 照片记录与缩略图 | 只要有库引用便保留。最后一个引用移除后，由后台清理照片记录与缩略图。替换缩略图时同步将旧文件登记为待清理文件。 |
+| 长图与分享配图 | 保留到所属库删除。再次生成会新增作品。 |
+| 分享记录 | 链接有效 30 天，到期后返回 `410 LINK_EXPIRED`。到期记录随所属作品删除，当前没有单独的定时删除。 |
+| 幂等记录 | 当前没有定时过期。删除资源后保留旧请求记录，避免用旧键意外创建资源。 |
+
+文件由后台维护线程回收。服务启动时还会回收上次异常退出留下的暂存文件和没有数据库引用的上传文件。
 
 ## 本地渲染与测试
 
@@ -51,4 +68,15 @@ uv pip install --python $py httpx
 & $py -X utf8 -m unittest server.test_app -v
 ```
 
-PDF 供本地导出。Beta HTTP 提供长图与只读链接。测试使用实际 P4 选图、搜索和 Chromium 渲染，通过可控转写结果覆盖队列、失败重试和跨账号访问。
+PDF 供本地导出。Beta HTTP 提供长图与只读链接。默认测试使用可控转写，覆盖请求体上限、并发 WAV 合并、后台 Worker 启停与重启恢复、失败重试和跨账号访问。另用实际 P4 选图、搜索和 Chromium 验证渲染。
+
+要运行真实转写测试，准备至少两片的 16 kHz 单声道 PCM16 WAV、一张清晰的 JPEG 或 PNG，以及确定出现在录音中的原话关键词。测试会乱序上传分片并以实际 Worker 转写，校验合并后的 PCM、搜索结果与 2160 像素长图。
+
+```powershell
+$env:ECHO_TEST_ASR_WAV = 'C:/fixtures/review.wav'
+$env:ECHO_TEST_ASR_IMAGE = 'C:/fixtures/review.jpg'
+$env:ECHO_TEST_ASR_QUERY = '安静'
+& $py -X utf8 -m unittest server.test_app.ApiTests.test_real_asr_from_reassembled_wav -v
+```
+
+基于 `e198154` 的真机联调在一台 Xiaomi 14 Pro 上通过 USB 实际发起七个 HTTP 接口，验证 51.50 MiB 原片、缺片补传、连接中断后的同键重试、FunASR 转写、搜索和 2160 × 2466 像素长图。手机 Chrome 确认了原片清除后分享页的中文和配图显示。P2 App 采集链和可由手机访问的 HTTPS 部署仍待验收。

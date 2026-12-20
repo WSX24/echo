@@ -72,9 +72,12 @@ def check_chunk(path, duration_ms):
 def combine_audio(destination, chunks):
     with wave.open(str(destination), "wb") as output:
         output.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
-        for path in chunks:
+        for path, frames in chunks:
             with wave.open(str(path), "rb") as source:
-                output.writeframesraw(source.readframes(source.getnframes()))
+                pcm = source.readframes(frames)
+                if len(pcm) != 2 * frames or source.getnframes() != frames:
+                    raise ValueError("Stored WAV part does not match the registered frame count")
+                output.writeframesraw(pcm)
 
 
 def duration_ms(frames):

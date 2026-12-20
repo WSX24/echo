@@ -13,7 +13,12 @@ log = logging.getLogger("echo.catalog")
 
 
 def media_pipeline():
-    return import_module("media")
+    try:
+        return import_module("media")
+    except ModuleNotFoundError as error:
+        if error.name != "media":
+            raise
+        raise RuntimeError("Echo needs the P4 media package. See server/README.md for setup.") from error
 
 
 def get_library(db, owner, library_id):
@@ -193,7 +198,7 @@ class Catalog:
         ):
             self.storage.garbage(db, (row[0] for row in db.execute(query, (library_id,))))
         db.execute("DELETE FROM libraries WHERE id=?", (library_id,))
-        # Shared thumbnails belong to the user's source photos and can be reused in another library.
+        # Sweep reclaims thumbnails only after their last library reference has been removed.
         return 204, None
 
 
