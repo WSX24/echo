@@ -232,7 +232,8 @@ class Main : ComponentActivity() {
         }
     }
 
-    private fun finishAudio(user: Boolean = false) {
+    private fun finishAudio(user: Boolean = false, reason: String = "exit") {
+        if (mic != null) android.util.Log.d("EchoCapture", "stop reason=$reason user=$user count=${round.photos.size}")
         timeout?.cancel()
         val ids = manual?.let { listOf(it) } ?: round.stop(user)
         mic?.stop(ids)
@@ -259,8 +260,9 @@ class Main : ComponentActivity() {
         val dir = library ?: return
         val id = uuid()
         val t = SystemClock.elapsedRealtime()
-        if (round.due(t)) finishAudio()
+        if (round.due(t)) finishAudio(reason = "expired")
         if (round.shutter(id,t)) begin(null)
+        android.util.Log.d("EchoCapture", "shutter live=${round.live} count=${round.photos.size}")
         val meta = JSONObject().put("kind","photo").put("client_asset_id",id)
             .put("source_fingerprint",id).put("captured_at",now()).put("burst_id",burst.add(id,t))
             .put("thumbnail",!round.live || round.photos.size <= 3)
@@ -268,7 +270,7 @@ class Main : ComponentActivity() {
             timeout?.cancel()
             timeout = lifecycleScope.launch {
                 delay(5000)
-                if (round.due(SystemClock.elapsedRealtime())) finishAudio()
+                if (round.due(SystemClock.elapsedRealtime())) finishAudio(reason = "timeout")
             }
         }
         val jpeg = File(dir,"$id.jpg")
@@ -292,6 +294,11 @@ class Main : ComponentActivity() {
     }
 
     @Composable private fun ColumnScope.CameraScreen() {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Button({ leave() },enabled = pending == 0) { Text("返回") }
+            if (mic != null) Button({ finishAudio(true, "stop_button") }) { Text("录音中 · 说完了") }
+            else Text("未录音")
+        }
         AndroidView(modifier = Modifier.weight(1f).fillMaxWidth(), factory = { ctx ->
             PreviewView(ctx).also { view ->
                 val future = ProcessCameraProvider.getInstance(ctx)
@@ -311,10 +318,8 @@ class Main : ComponentActivity() {
                 }
             }
         })
-        Row {
-            Button({ leave() },enabled = pending == 0) { Text("返回") }
-            Button({ shoot() },enabled = capture != null) { Text("拍照 · $pending") }
-            if (mic != null) Button({ finishAudio(true) }) { Text("录音中 · 说完了") }
+        Button({ shoot() },modifier = Modifier.fillMaxWidth().height(72.dp),enabled = capture != null) {
+            Text("拍照 · $pending")
         }
     }
 
