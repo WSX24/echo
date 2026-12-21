@@ -210,6 +210,55 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get(f"{endpoint}/audio/{voice_id}", headers=OTHER).status_code, 404)
         self.assertEqual(self.upload(library, finish).json()["voice_id"], voice_id)
 
+    def test_p2_capture_upload_contract(self):
+        # Wire format of P2 Upload.kt at 5907f60. The fourth photo has no file.
+        library = self.library()
+        instant = "2026-11-02T14:32:00.123456789+08:00"
+        group = str(uuid4())
+        jpeg = photo()
+        assets = []
+
+        def send(meta, file=None, key=None):
+            key = key or str(uuid4())
+            boundary = "Echo" + key
+            body = (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="meta"\r\n'
+                f'Content-Type: application/json\r\n\r\n{json.dumps(meta)}'
+            ).encode()
+            if file:
+                ext, mime = ("wav", "audio/wav") if meta["kind"] == "audio_chunk" else ("jpg", "image/jpeg")
+                body += (
+                    f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="part.{ext}"\r\n'
+                    f'Content-Type: {mime}\r\n\r\n'
+                ).encode() + file
+            return self.client.post(
+                f"/api/v1/libraries/{library}/uploads",
+                headers={"Idempotency-Key": key, "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                content=body + f"\r\n--{boundary}--\r\n".encode(),
+            ).raise_for_status().json()
+
+        for index in range(4):
+            local = str(uuid4()) if index else group
+            meta = dict(kind="photo", client_asset_id=local, source_fingerprint=local,
+                        captured_at=instant, burst_id=group, size_bytes=len(jpeg))
+            assets.append(send(meta, jpeg if index < 3 else None)["asset_id"])
+        recording = str(uuid4())
+        for index, frames in enumerate((28800, 641)):
+            send(dict(kind="audio_chunk", recording_id=recording, index=index,
+                      duration_ms=max(1, frames // 16)), wav(frames))
+        finish = dict(kind="audio_finish", recording_id=recording, chunk_count=2,
+                      recorded_at=instant, binding_source="auto", asset_ids=assets)
+        key = "d7e39f89-3837-3cb0-b152-b2f22311d754"
+        voice = send(finish, key=key)["voice_id"]
+        self.assertEqual(send(finish, key=key)["voice_id"], voice)
+        self.assertTrue(send(dict(kind="original", asset_id=assets[-1], confirmed_at=instant), jpeg)["original_ready"])
+        detail = self.detail(library)
+        self.assertEqual(len(detail["voices"]), 1)
+        self.assertCountEqual(detail["voices"][0]["asset_ids"], assets)
+        self.assertEqual(detail["voices"][0]["duration_ms"], 1841)
+        self.assertEqual({item["burst_id"] for item in detail["assets"]}, {group})
+        self.assertEqual(sum(bool(item["thumbnail_url"]) for item in detail["assets"]), 3)
+
     def test_chunked_body_limits_are_reported_as_413(self):
         library = self.library()
         headers = {"Idempotency-Key": str(uuid4()), "Transfer-Encoding": "chunked"}

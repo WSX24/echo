@@ -4,21 +4,12 @@
 
 ## 本地启动
 
-在仓库根目录用 PowerShell 执行。应用启动时检查 P4 的 `media` 包是否可用。仓库中已有 `media` 时直接使用同仓库版本。P4 合入前可临时通过独立工作树接入。
+在 Git 仓库根目录用 PowerShell 执行，需要 Python 3.10、Git 和 uv。安装器优先使用同仓库的 `media`。P4 合入前，安装器从本地 Git 对象或公开仓库获取[固定版本 efa79e9](https://github.com/WSX24/echo/commit/efa79e94287f4459c1477cc9a36130a45e5ce388)，在临时目录打包并安装到虚拟环境。无需切换分支或设置 `PYTHONPATH`。此前使用独立工作树的终端请先清除旧的 P4 路径。
 
 ```powershell
-$mediaDir = Join-Path $PWD 'media'
-if (-not (Test-Path -LiteralPath (Join-Path $mediaDir 'pyproject.toml'))) {
-    if (-not (Test-Path -LiteralPath '../echo-p4/media/pyproject.toml')) {
-        git worktree add --detach ../echo-p4 origin/feature/1-p4-media
-    }
-    $p4 = (Resolve-Path ../echo-p4).Path
-    $env:PYTHONPATH = $p4
-    $mediaDir = Join-Path $p4 'media'
-}
 uv venv --python 3.10 .venv
 $py = (Resolve-Path .venv/Scripts/python.exe).Path
-uv pip install --python $py -r server/requirements.txt -r "$mediaDir/pyproject.toml" --extra asr
+& $py -m server.install
 $env:PLAYWRIGHT_BROWSERS_PATH = "$PWD/.echo-data/browser"
 & $py -m playwright install chromium --only-shell
 ```
@@ -40,7 +31,7 @@ $env:ECHO_FONT = 'C:/Windows/Fonts/NotoSansSC-VF.ttf'
 
 ## API 联调
 
-1. 在 `/docs` 用 Bearer 凭证授权，通过 `POST /api/v1/libraries` 建库。
+1. 用 `GET /health` 检查入口。在本地 `/docs` 用 Bearer 凭证授权，通过 `POST /api/v1/libraries` 建库。P2 设置页填写 `https://<域名>/api/v1` 和不带 `Bearer ` 前缀的令牌，服务端 `ECHO_PUBLIC_URL` 只填 `https://<域名>`。临时域名改变后须更新服务配置、重启并重新签发分享链接。仅用公开样例做临时演示，令牌和分享链接不要提交到仓库。
 2. 按 [上传协议](../docs/接口文档.md#upload)登记照片，上传独立的 WAV 分片，再提交绑定。详情页返回处理状态、原话和音频 URL。
 3. 确认后上传原片，取最新 `revision`，发起生成并轮询进度。完成后用鉴权请求下载 PNG。
 4. 用户复制链接时调用 `POST /api/v1/artifacts/{artifact_id}/shares`。浏览器打开返回的 URL 时无需 Bearer 凭证，链接有效期为 30 天。
@@ -69,6 +60,8 @@ uv pip install --python $py httpx
 ```
 
 PDF 供本地导出。Beta HTTP 提供长图与只读链接。默认测试使用可控转写，覆盖请求体上限、并发 WAV 合并、后台 Worker 启停与重启恢复、失败重试和跨账号访问。另用实际 P4 选图、搜索和 Chromium 验证渲染。
+
+[P3 CI](../.github/workflows/p3.yml) 在推送到 P3 分支和向 dev 提交相关 PR 时运行。独立测试环境使用 `python -m server.install --test`，安装 Chromium 后执行 `python -m unittest -v server.test_app media.test_handoff`。CI 验证 P4 日志样例和 P2 [Upload.kt 的请求格式](https://github.com/WSX24/echo/blob/5907f60d7828ec8afef7baf652ff2b0ee7c32a5e/android/app/src/main/java/echo/Upload.kt)，包括连拍前三张缩略图、纯元数据照片、亚毫秒时间、WAV 尾片、同键重试和原片确认。真实模型测试需在完整安装后另行执行。P4 自身的完整回归还需要原仓库中的 `log/data.json`，应从 P4 工作树运行。
 
 要运行真实转写测试，准备至少两片的 16 kHz 单声道 PCM16 WAV、一张清晰的 JPEG 或 PNG，以及确定出现在录音中的原话关键词。测试会乱序上传分片并以实际 Worker 转写，校验合并后的 PCM、搜索结果与 2160 像素长图。
 
