@@ -9,6 +9,8 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from PIL import Image, ImageOps
 from playwright.sync_api import sync_playwright
 
+from .journal import groups, read_journal
+
 CSS_WIDTH = 1080
 SCALE = 2
 RENDER_ORIGIN = "https://echo-render.invalid"
@@ -38,7 +40,9 @@ def render_journal(journal, image_paths, destination, font=None, *, pdf=False):
                 photo.paste(alpha, mask=alpha.getchannel("A"))
             photo.convert("RGB").save(photos / name, quality=88, optimize=True)
 
-    html = TEMPLATES.get_template("journal.html").render(journal=journal, photos=photo_names, font=bool(font))
+    html = TEMPLATES.get_template("journal.html").render(
+        journal=journal, photos=photo_names, font=bool(font), groups=groups,
+    )
     (destination / "index.html").write_text(html, encoding="utf-8")
     resources = {"/": destination / "index.html"}
     resources.update({f"/photos/{name}": photos / name for name in photo_names.values()})
@@ -91,7 +95,7 @@ def main():
 
     if options.output.exists():
         parser.error("输出目录已存在")
-    journal = Journal.model_validate_json(options.journal.read_text("utf-8-sig")).model_dump(mode="json")
+    journal = read_journal(Journal, json.loads(options.journal.read_text("utf-8-sig")))
     mapping = json.loads(options.images.read_text("utf-8-sig"))
     images = {
         asset_id: (options.images.resolve().parent / source).resolve(strict=True)

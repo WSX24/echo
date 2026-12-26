@@ -10,6 +10,7 @@ from threading import Event, Thread
 from pydantic import ValidationError
 
 from .catalog import media_pipeline, p4_voice, touch, voice_rows
+from .journal import read_journal, restore_shared_voices
 from .protocol import ApiError
 from .render import render_journal
 from .storage import json_text
@@ -170,10 +171,9 @@ class Worker:
             raise ApiError(422, "NO_SPEECH", "至少留一句声音")
         pipeline = self.pipeline()
         photos = []
-        sources = {asset["id"]: self.storage.root / asset["original"] for asset in payload["assets"]}
-        missing = [asset_id for asset_id, path in sources.items() if not path.is_file()]
-        if missing:
-            raise ApiError(409, "MISSING_ORIGINALS", "生成所需原片不可用，请重新确认上传", True, {"asset_ids": missing})
+        sources = self.authorized_originals(job, payload)
+        if sources is None:
+            return
         for asset in payload["assets"]:
             path = sources[asset["id"]]
             try:
@@ -188,16 +188,26 @@ class Worker:
         library = pipeline.Library.model_validate(
             dict(id=job["library_id"], name=payload["name"], assets=photos, voices=usable)
         )
+        # Originals may have expired or been cleared while analyzing the photos.
+        if self.authorized_originals(job, payload) is None:
+            return
+        semantic = {}
         try:
-            output = pipeline.generate_log(library)
+            output = pipeline.generate_log(library, image_paths=sources, semantic_status=semantic)
         except ValidationError:
             raise
         except ValueError as exc:
+            if str(exc).endswith("没有可用的独立或共享配图，请调整绑定"):
+                raise ApiError(422, "NO_USABLE_PHOTO", "没有可用的独立或共享配图，请调整绑定") from None
             if str(exc) == "没有可用的配图":
                 raise ApiError(422, "NO_USABLE_PHOTO", str(exc)) from None
             if str(exc) == "至少留一句声音":
                 raise ApiError(422, "NO_SPEECH", str(exc)) from None
             raise
+        finally:
+            used, reason = semantic.get("semantic_used"), semantic.get("fallback_reason")
+            level = logging.INFO if used and reason is None else logging.WARNING
+            log.log(level, "job=%s semantic_used=%s fallback_reason=%s", job["id"], used, reason)
         journal = validate_journal(pipeline, library, output)
         with self.storage.connect(write=True) as db:
             if not db.execute(
@@ -213,6 +223,27 @@ class Worker:
                 log.exception("Journal rendering failed job=%s", job["id"])
                 raise ApiError(500, "RENDER_FAILED", "图文日志渲染失败", True) from None
             self.publish(job, payload, target, width, height)
+
+    def authorized_originals(self, job, payload):
+        with self.storage.connect() as db:
+            if not db.execute("SELECT 1 FROM jobs WHERE id=? AND status='selecting'", (job["id"],)).fetchone():
+                return None
+            current = {row["photo_id"]: row for row in db.execute(
+                "SELECT photo_id,original,original_expires FROM assets WHERE library_id=?", (job["library_id"],)
+            )}
+        now = int(time.time())
+        sources = {}
+        missing = []
+        for asset in payload["assets"]:
+            row = current.get(asset["id"])
+            if (row is None or row["original"] != asset["original"]
+                    or not self.storage.original_available(row, now)):
+                missing.append(asset["id"])
+            else:
+                sources[asset["id"]] = self.storage.root / row["original"]
+        if missing:
+            raise ApiError(409, "MISSING_ORIGINALS", "生成所需原片不可用，请重新确认上传", True, {"asset_ids": missing})
+        return sources
 
     @staticmethod
     def snapshot_asr_status(db, job, payload):
@@ -272,20 +303,23 @@ class Worker:
 
 
 def validate_journal(pipeline, library, output):
-    journal = pipeline.Journal.model_validate(output)
-    if journal.library_id != library.id or journal.title != library.name:
+    journal = read_journal(pipeline.Journal, output)
+    if journal["library_id"] != library.id or journal["title"] != library.name:
         raise ValueError("Journal does not match the source library")
     assets = {photo.id: photo for photo in library.assets}
     voices = {voice.id: voice for voice in library.voices}
-    for day in journal.days:
-        times = [entry.time for entry in day.entries]
+    for day in journal["days"]:
+        times = [entry["time"] for entry in day["entries"]]
         if times != sorted(times):
             raise ValueError("Journal entries are out of chronological order")
-        for entry in day.entries:
-            voice = voices.get(entry.voice_id)
-            if voice is None or entry.text != voice.clean_text.strip() or not set(entry.asset_ids) <= set(voice.asset_ids):
+        for entry in day["entries"]:
+            voice = voices.get(entry["voice_id"])
+            if (voice is None or entry["text"] != voice.clean_text.strip()
+                    or not set(entry["asset_ids"]) <= set(voice.asset_ids)):
                 raise ValueError("Journal entry does not match its source voice")
-            stamps = [assets[asset_id].captured_at for asset_id in entry.asset_ids]
-            if any(stamp.date() != day.date for stamp in stamps) or stamps[0].strftime("%H:%M") != entry.time:
+            stamps = [assets[asset_id].captured_at for asset_id in entry["asset_ids"]]
+            if (any(stamp.date().isoformat() != day["date"] for stamp in stamps)
+                    or stamps[0].strftime("%H:%M") != entry["time"]):
                 raise ValueError("Journal entry time does not match source photos")
-    return journal.model_dump(mode="json")
+    restore_shared_voices(journal, library.voices)
+    return journal

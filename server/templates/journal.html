@@ -53,12 +53,13 @@
     {% for day in journal.days %}
     <section>
       <h2><time>{{ day.date }}</time></h2>
-      {% for entry in day.entries %}
+      {% for group in groups(day.entries) %}
+      {% set entry = group[0] %}
       <article class="{{ entry.layout }}">
         {% set caption %}
         <div class="caption">
           <time datetime="{{ day.date }}T{{ entry.time }}">{{ entry.time }}</time>
-          <blockquote>{{ entry.text }}</blockquote>
+          {% for quote in group %}<blockquote>{{ quote.text }}</blockquote>{% endfor %}
         </div>
         {% endset %}
         {% if entry.layout == "text" %}{{ caption }}{% endif %}

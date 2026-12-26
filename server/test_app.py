@@ -23,6 +23,7 @@ from PIL import Image
 from .app import create_app
 from .catalog import media_pipeline
 from .ingest import MAX_META, combine_audio
+from .journal import groups, read_journal
 from .render import render_journal
 from .storage import Settings
 from .worker import validate_journal
@@ -51,6 +52,42 @@ def path(url):
 
 
 class JournalValidationTests(unittest.TestCase):
+    def test_shared_entries_preserve_counts_and_bindings(self):
+        pipeline = media_pipeline()
+        library = pipeline.Library.model_validate({
+            "id": "lib", "name": "同图补录",
+            "assets": [{"id": key, "captured_at": STAMP, "quality": .8, "fingerprint": key,
+                        "phash": "0000000000000000"} for key in ("first", "second", "similar")],
+            "voices": [
+                {"id": str(i), "asset_ids": [key], "recorded_at": STAMP,
+                 "binding_source": "manual", "clean_text": f"原话{i}"}
+                for i, key in enumerate(("first", "first", "first", "second", "similar"))
+            ],
+        })
+        original = {"library_id": "lib", "title": library.name, "version": "1.0",
+                    "date_range": ["2026-11-02"] * 2, "photo_count": 2, "voice_count": 1,
+                    "days": [{"date": "2026-11-02", "entries": [
+                        {"time": "14:32", "voice_id": "0", "text": "原话0",
+                         "layout": "split", "asset_ids": ["first", "second"]}]}]}
+        library.voices[0].asset_ids.append("second")
+        shared = validate_journal(pipeline, library, original)
+        self.assertEqual((shared["photo_count"], shared["voice_count"]), (2, 3))
+        entries = shared["days"][0]["entries"]
+        self.assertEqual([e["voice_id"] for e in entries], ["0", "1", "2"])
+        self.assertEqual(len(groups(entries)), 1)
+        self.assertEqual(read_journal(pipeline.Journal, shared), shared)
+        self.assertEqual(validate_journal(pipeline, library, shared), shared)
+        self.assertEqual(len(original["days"][0]["entries"]), 1)
+        for changes in ({"layout": "full"}, {"time": "14:33"}, {"voice_id": "0"},
+                        {"text": "原话被替换"}, {"asset_ids": ["second"]}, {"voice_id": "3", "text": "原话3"}):
+            invalid = deepcopy(shared)
+            invalid["days"][0]["entries"][1].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_journal(pipeline, library, invalid)
+        for field in ("photo_count", "voice_count"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                read_journal(pipeline.Journal, {**shared, field: 4})
+
     def test_requires_daily_entries_in_time_order(self):
         pipeline = media_pipeline()
         library = pipeline.Library.model_validate({
@@ -133,9 +170,9 @@ class ApiTests(unittest.TestCase):
             parts["file"] = ("test.data", data, "application/octet-stream")
         return self.write("POST", f"/libraries/{library}/uploads", files=parts, key=key)
 
-    def register(self, library, number=1, data=None):
+    def register(self, library, number=1, data=None, *, stamp=STAMP):
         meta = dict(kind="photo", client_asset_id=f"p{number}", source_fingerprint=f"fp{number}",
-                    captured_at=STAMP, size_bytes=5)
+                    captured_at=stamp, size_bytes=5)
         result = self.upload(library, meta, data)
         self.assertIn(result.status_code, (200, 201), result.text)
         return result.json()["asset_id"]
@@ -145,12 +182,12 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()
 
-    def bind_voice(self, library, assets, index=1, *, process=True):
+    def bind_voice(self, library, assets, index=1, *, process=True, source="auto"):
         recording = f"round{index}"
         chunk = self.upload(library, dict(kind="audio_chunk", recording_id=recording, index=0, duration_ms=1000), wav())
         self.assertEqual(chunk.status_code, 200, chunk.text)
         voice = self.upload(library, dict(kind="audio_finish", recording_id=recording, chunk_count=1,
-                                        recorded_at=STAMP, asset_ids=assets, binding_source="auto"))
+                                        recorded_at=STAMP, asset_ids=assets, binding_source=source))
         self.assertEqual(voice.status_code, 202, voice.text)
         if process:
             self.assertTrue(self.app.state.worker.step())
@@ -357,7 +394,9 @@ class ApiTests(unittest.TestCase):
             return 2160, 12
 
         renderer = Mock(side_effect=test_render)
-        with self.running_worker(lambda: self.pipeline, renderer) as resumed:
+        with patch("media.semantic.image_vectors", return_value={}), self.running_worker(
+            lambda: self.pipeline, renderer
+        ) as resumed:
             self.assertTrue(resumed.thread.is_alive())
             self.assertTrue(resumed.maintenance.is_alive())
             result = self.wait_for_generation(job_id, timeout=10)
@@ -405,7 +444,7 @@ class ApiTests(unittest.TestCase):
 
         if font := os.environ.get("ECHO_FONT"):
             self.settings.font = Path(font).resolve(strict=True)
-        with self.running_worker(media_pipeline):
+        with self.assertLogs("uvicorn.error.echo.worker", "INFO") as logs, self.running_worker(media_pipeline):
             completed = self.wait_for_generation(queued.json()["job_id"], timeout=180)
             detail = self.detail(library)
             voice = detail["voices"][0]
@@ -418,6 +457,8 @@ class ApiTests(unittest.TestCase):
             screenshot = self.client.get(completed["result"]["image_url"]).raise_for_status().content
             with Image.open(io.BytesIO(screenshot)) as image:
                 self.assertEqual(image.width, 2160)
+        if os.environ.get("ECHO_TEST_SEMANTIC") == "1":
+            self.assertIn("semantic_used=True fallback_reason=None", "\n".join(logs.output))
 
     def test_thumbnail_is_collected_after_the_last_library_is_deleted(self):
         first, second = self.library("使用同一照片一"), self.library("使用同一照片二")
@@ -633,6 +674,112 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(job["status"], "failed")
         self.assertEqual(set(job["error"]["details"]["asset_ids"]), set(assets))
         self.assertFalse((self.root / "artifacts" / queued["job_id"]).exists())
+
+    def queue_one_photo(self):
+        library = self.library()
+        asset = self.register(library)
+        self.bind_voice(library, [asset])
+        ready = self.upload(library, dict(kind="original", asset_id=asset, confirmed_at=STAMP), photo())
+        queued = self.write("POST", f"/libraries/{library}/generations",
+                            json={"revision": ready.json()["revision"]}).raise_for_status()
+        return library, queued.json()["job_id"]
+
+    def test_clearing_originals_during_analysis_skips_semantic_ranking(self):
+        library, job = self.queue_one_photo()
+        analyze = self.pipeline.analyze
+
+        def clear_after_analysis(path):
+            result = analyze(path)
+            self.assertEqual(self.write("DELETE", f"/libraries/{library}/originals").status_code, 204)
+            return result
+
+        self.pipeline.analyze = clear_after_analysis
+        self.pipeline.generate_log = Mock()
+        self.assertTrue(self.app.state.worker.step())
+        self.pipeline.generate_log.assert_not_called()
+        result = self.client.get(f"/api/v1/generations/{job}").json()
+        self.assertEqual(result["error"]["code"], "MISSING_ORIGINALS")
+
+    def test_unavailable_shared_photo_is_a_binding_error(self):
+        _, job = self.queue_one_photo()
+        self.pipeline.generate_log = Mock(side_effect=ValueError("v1 没有可用的独立或共享配图，请调整绑定"))
+        with self.assertLogs("uvicorn.error.echo.worker", "WARNING"):
+            self.assertTrue(self.app.state.worker.step())
+        result = self.client.get(f"/api/v1/generations/{job}").json()
+        self.assertEqual(result["error"]["code"], "NO_USABLE_PHOTO")
+        self.assertFalse(result["error"]["retryable"])
+        self.assertNotIn("v1", result["error"]["message"])
+
+    def test_semantic_fallback_warns_and_still_renders(self):
+        from media.semantic import SemanticUnavailable
+
+        _, job = self.queue_one_photo()
+        with patch("media.semantic.image_vectors", side_effect=SemanticUnavailable("offline")), \
+                self.assertLogs("media.semantic", "WARNING"), \
+                self.assertLogs("uvicorn.error.echo.worker", "WARNING") as logs:
+            self.assertTrue(self.app.state.worker.step())
+        self.assertIn(f"job={job} semantic_used=False fallback_reason=model_unavailable", "\n".join(logs.output))
+        result = self.client.get(f"/api/v1/generations/{job}").json()
+        self.assertEqual(result["status"], "completed")
+
+    def test_shared_photo_with_p4_and_authorized_paths(self):
+        library = self.library()
+        asset = self.register(library)
+        next_day = [self.register(library, i, stamp="2026-11-03T10:00:00+08:00") for i in (2, 3)]
+        self.bind_voice(library, [asset], source="manual")
+        self.asr.return_value = {"clean_text": "另一句 & 原话", "timestamps_ms": [[10, 800]]}
+        self.bind_voice(library, [asset], index=2, source="manual")
+        self.asr.return_value = {"clean_text": "第二天", "timestamps_ms": [[10, 800]]}
+        self.bind_voice(library, next_day, index=3)
+        for index, key in enumerate([asset, *next_day]):
+            ready = self.upload(library, dict(kind="original", asset_id=key, confirmed_at=STAMP), photo(index))
+            self.assertEqual(ready.status_code, 200)
+        other = self.library("另一个库")
+        other_asset = self.register(other, 4)
+        self.upload(other, dict(kind="original", asset_id=other_asset, confirmed_at=STAMP), photo(4))
+        queued = self.write("POST", f"/libraries/{library}/generations",
+                            json={"revision": ready.json()["revision"]})
+        job = queued.json()["job_id"]
+        self.pipeline.generate_log = Mock(wraps=self.pipeline.generate_log)
+        with self.assertLogs("uvicorn.error.echo.worker", "INFO") as logs:
+            self.assertTrue(self.app.state.worker.step())
+        options = self.pipeline.generate_log.call_args.kwargs
+        self.assertEqual(set(options["image_paths"]), {asset, *next_day})
+        self.assertNotIn("vectors", options)
+        for index, key in enumerate([asset, *next_day]):
+            self.assertTrue(options["image_paths"][key].is_relative_to(self.root / "media"))
+            self.assertEqual(options["image_paths"][key].read_bytes(), photo(index))
+        self.assertIn("semantic_used", options["semantic_status"])
+        self.assertIn("fallback_reason", options["semantic_status"])
+        self.assertIn(f"job={job} semantic_used=", "\n".join(logs.output))
+        if os.environ.get("ECHO_TEST_SEMANTIC") == "1":
+            self.assertEqual(options["semantic_status"], {"semantic_used": True, "fallback_reason": None})
+        shared = self.write("POST", f"/artifacts/{job}/shares", json={})
+        self.assertEqual(shared.status_code, 201, shared.text)
+        page = self.client.get(path(shared.json()["share_url"])).raise_for_status().text
+        self.assertEqual(page.count("<img "), 2)
+        self.assertEqual(page.count("<article "), 2)
+        self.assertEqual(page.count("<blockquote"), 3)
+        self.assertEqual(page.count("第二天"), 1)
+        self.assertLess(page.index("另一句"), page.index("第二天"))
+        self.assertEqual(page.count("另一句 &amp; 原话"), 1)
+        self.assertEqual(page.count("院子很安静。&lt;script&gt;"), 1)
+        for i in (0, 1):
+            self.assertEqual(self.client.get(path(shared.json()["share_url"]) + f"photos/{i}.jpg").status_code, 200)
+
+    def test_same_fingerprint_across_uploads_and_owners(self):
+        library = self.library()
+        asset = self.register(library)
+        alias = dict(kind="photo", client_asset_id="alias", source_fingerprint="fp1",
+                     captured_at=STAMP, size_bytes=5)
+        self.assertEqual(self.upload(library, alias).json()["asset_id"], asset)
+        conflict = self.upload(library, {**alias, "source_fingerprint": "different"})
+        self.assertEqual(conflict.status_code, 409)
+        self.assertEqual(conflict.json()["error"]["code"], "IDEMPOTENCY_CONFLICT")
+        self.assertEqual(len(self.detail(library)["assets"]), 1)
+        self.assertEqual(self.register(self.library("另一个库")), asset)
+        self.client.headers.update(OTHER)
+        self.assertNotEqual(self.register(self.library("其他用户")), asset)
 
     def test_complete_journal_share_and_clear(self):
         library = self.library("泉州 <三日>")

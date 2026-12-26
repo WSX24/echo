@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-P4 = "efa79e94287f4459c1477cc9a36130a45e5ce388"
+P4 = "51b5c62c82dc2e81f301c69b9727207b6e130dd6"
 REPO = "https://github.com/WSX24/echo.git"
 
 
@@ -41,7 +41,7 @@ media = ["*.json", "p3/*.json", "lab_ui/*"]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--test", action="store_true", help="Install HTTP test tools instead of ASR models' dependencies")
+    parser.add_argument("--test", action="store_true", help="Install HTTP test tools without ASR or CLIP dependencies")
     args = parser.parse_args()
     if sys.prefix == sys.base_prefix:
         parser.error("Run with the Python interpreter in a virtual environment")
@@ -52,11 +52,11 @@ def main():
             print("Using media from this checkout", flush=True)
             install.extend(["-r", project])
             if not args.test:
-                install.extend(["--extra", "asr"])
+                install.extend(["--extra", "asr", "--extra", "semantic"])
         else:
             print(f"Installing media from {P4}", flush=True)
             package = pinned_media(Path(temporary))
-            install.append(str(package) if args.test else f"{package}[asr]")
+            install.append(str(package) if args.test else f"{package}[asr,semantic]")
         if args.test:
             install.append("httpx")
         subprocess.run(install, check=True)

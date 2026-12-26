@@ -4,7 +4,7 @@
 
 ## 本地启动
 
-在 Git 仓库根目录用 PowerShell 执行，需要 Python 3.10、Git 和 uv。安装器优先使用同仓库的 `media`。P4 合入前，安装器从本地 Git 对象或公开仓库获取[固定版本 efa79e9](https://github.com/WSX24/echo/commit/efa79e94287f4459c1477cc9a36130a45e5ce388)，在临时目录打包并安装到虚拟环境。无需切换分支或设置 `PYTHONPATH`。此前使用独立工作树的终端请先清除旧的 P4 路径。
+在 Git 仓库根目录用 PowerShell 执行，需要 Python 3.10、Git 和 uv。安装器优先使用同仓库的 `media`。P4 合入前，安装器从本地 Git 对象或公开仓库获取[固定版本 51b5c62](https://github.com/WSX24/echo/commit/51b5c62c82dc2e81f301c69b9727207b6e130dd6)，在临时目录打包并安装到虚拟环境。无需切换分支或设置 `PYTHONPATH`。此前使用独立工作树的终端请先清除旧的 P4 路径。
 
 ```powershell
 uv venv --python 3.10 .venv
@@ -13,6 +13,15 @@ $py = (Resolve-Path .venv/Scripts/python.exe).Path
 $env:PLAYWRIGHT_BROWSERS_PATH = "$PWD/.echo-data/browser"
 & $py -m playwright install chromium --only-shell
 ```
+
+完整安装包含 ASR 和 Chinese-CLIP 的 Python 依赖。首次启用语义选图时，用启动服务的同一解释器和工作目录执行以下命令。P4 会下载并校验模型，权重文件约 753 MB，位于当前导入的 `media/.cache/clip`。切换 P4 工作树或虚拟环境后请重新确认路径。
+
+```powershell
+& $py -c "import media; print(media.__file__)"
+& $py -X utf8 -m media.setup_clip
+```
+
+生成时查看对应任务的 `semantic_used` 与 `fallback_reason`。只有 `True` 和 `None` 同时出现才算完整启用。出现 `model_unavailable` 时检查模型缓存和依赖，`no_vectors` 或 `incomplete_vectors` 时检查候选图是否可读。降级后仍可能生成长图。
 
 Linux 使用虚拟环境下的 `bin/python`，可在安装 Chromium 时加 `--with-deps`。首轮转写从 ModelScope 下载模型，后续复用 `MODELSCOPE_CACHE`。部署前可按 P4 工作树中 `media/README.md` 的方法用一条 PCM16 WAV 预热 ASR。
 
@@ -63,13 +72,16 @@ PDF 供本地导出。Beta HTTP 提供长图与只读链接。默认测试使用
 
 [P3 CI](../.github/workflows/p3.yml) 在推送到 P3 分支和向 dev 提交相关 PR 时运行。独立测试环境使用 `python -m server.install --test`，安装 Chromium 后执行 `python -m unittest -v server.test_app media.test_handoff`。CI 验证 P4 日志样例和 P2 [Upload.kt 的请求格式](https://github.com/WSX24/echo/blob/5907f60d7828ec8afef7baf652ff2b0ee7c32a5e/android/app/src/main/java/echo/Upload.kt)，包括连拍前三张缩略图、纯元数据照片、亚毫秒时间、WAV 尾片、同键重试和原片确认。真实模型测试需在完整安装后另行执行。P4 自身的完整回归还需要原仓库中的 `log/data.json`，应从 P4 工作树运行。
 
-要运行真实转写测试，准备至少两片的 16 kHz 单声道 PCM16 WAV、一张清晰的 JPEG 或 PNG，以及确定出现在录音中的原话关键词。测试会乱序上传分片并以实际 Worker 转写，校验合并后的 PCM、搜索结果与 2160 像素长图。
+要运行真实转写测试，准备至少两片的 16 kHz 单声道 PCM16 WAV、一张清晰的 JPEG 或 PNG，以及确定出现在录音中的原话关键词。测试会乱序上传分片并以实际 Worker 转写，校验合并后的 PCM、搜索结果与 2160 像素长图。设置 `ECHO_TEST_SEMANTIC=1` 后，以下两项测试都会要求实际启用语义排序，发生降级即失败。
 
 ```powershell
 $env:ECHO_TEST_ASR_WAV = 'C:/fixtures/review.wav'
 $env:ECHO_TEST_ASR_IMAGE = 'C:/fixtures/review.jpg'
 $env:ECHO_TEST_ASR_QUERY = '安静'
-& $py -X utf8 -m unittest server.test_app.ApiTests.test_real_asr_from_reassembled_wav -v
+$env:ECHO_TEST_SEMANTIC = '1'
+& $py -X utf8 -m unittest -v server.test_app.ApiTests.test_real_asr_from_reassembled_wav server.test_app.ApiTests.test_shared_photo_with_p4_and_authorized_paths
 ```
+
+双日用例使用三张候选照片和三段录音，验证同一主图下两条补录均保留、整份日志只显示两张图。P4 的 `51b5c62` 会省略没有独立配图的原话，P3 在校验后仅为存在唯一明确主图绑定的原话补齐展示。若 P4 已返回共享条目，P3 保留原顺序。长图、只读页和离线 PDF 复用同一模板。
 
 基于 `e198154` 的真机联调在一台 Xiaomi 14 Pro 上通过 USB 实际发起七个 HTTP 接口，验证 51.50 MiB 原片、缺片补传、连接中断后的同键重试、FunASR 转写、搜索和 2160 × 2466 像素长图。手机 Chrome 确认了原片清除后分享页的中文和配图显示。P2 App 采集链和可由手机访问的 HTTPS 部署仍待验收。
