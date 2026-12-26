@@ -353,6 +353,9 @@ class Main : ComponentActivity() {
                 File(dir,"pending").delete()
                 status = "已取消"
             }
+            catch (_: java.net.SocketTimeoutException) {
+                status = if (originals) "上传超时，请重新确认上传原片，已成功的文件会跳过" else "连接超时，请点同步 / 重试"
+            }
             catch (e: Exception) { status = "失败 · ${e.message}" }
             finally { uploading = false; version++; drain() }
         }

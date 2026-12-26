@@ -15,7 +15,9 @@ fun File.persist(text: String) {
     check(tmp.renameTo(this))
 }
 
-class Upload(private val base: String, private val token: String, private val status: (String)->Unit) {
+class Upload(private val base: String, private val token: String,
+             private val originalTimeoutMs: Int = 120_000,
+             private val status: (String)->Unit) {
     private fun post(path: String, key: String, meta: JSONObject, file: File? = null): JSONObject {
         require(base.startsWith("https://")) { "请设置 HTTPS 服务地址" }
         val url = URL(base.trimEnd('/') + path)
@@ -23,7 +25,7 @@ class Upload(private val base: String, private val token: String, private val st
         try {
             conn.instanceFollowRedirects = false
             conn.connectTimeout = 10000
-            conn.readTimeout = 45000
+            conn.readTimeout = if (meta.optString("kind") == "original") originalTimeoutMs else 45_000
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.setRequestProperty("Authorization","Bearer $token")
