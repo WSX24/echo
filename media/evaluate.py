@@ -1,6 +1,8 @@
 """Evaluate manually labelled, local test cases without logging audio/text."""
 import argparse
+import contextlib
 import json
+import sys
 from pathlib import Path
 
 from . import generate_log, transcribe
@@ -53,8 +55,15 @@ def evaluate(cases, folder=Path(".")):
                 and all(x is not None and x < 150 for x in alignments))
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("cases", type=Path)
     path = parser.parse_args().cases
-    print(json.dumps(evaluate(json.loads(path.read_text("utf-8-sig")), path.parent), indent=2))
+    # Model loaders can print startup notices even with progress bars disabled.
+    with contextlib.redirect_stdout(sys.stderr):
+        result = evaluate(json.loads(path.read_text("utf-8-sig")), path.parent)
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

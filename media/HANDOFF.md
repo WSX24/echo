@@ -1,0 +1,73 @@
+# P4 后端交接说明
+
+P4 通过 Python 函数供后端调用。P3 负责权限、文件与数据库、任务重试、HTTP 和渲染。当前可验证本地函数与数据结构，真实联调仍待安排。独立验收情况见[验收报告](ACCEPTANCE.md)。
+
+## 1. 在 Windows 上启动
+
+在包含 `media` 和 `log` 的根目录打开 PowerShell。使用 Python 3.10 和 uv。新建环境时执行首行，复用现有项目环境时跳过。以下依赖版本与本机验证环境一致。
+
+```powershell
+uv venv --python 3.10 media/.venv
+$py = (Resolve-Path media/.venv/Scripts/python.exe).Path
+uv pip install --python $py -r media/requirements-win-py310.txt
+uv pip check --python $py
+& $py -B -X utf8 -m unittest discover -s media -t . -v
+& $py -B -X utf8 -m media generate media/p3/library.json
+& $py -B -X utf8 -m media validate media/p3/journal.json
+& $py -B -X utf8 -m media search media/example.json --query 安静
+```
+
+预期 44 项测试通过。双日样例“泉州两日”包含 3 张图、2 段语音。首日 14:32 为 a1 单图，次日 09:02 依次为 a2、a3。搜索命中 a1。此处使用虚构数据，无需模型权重。
+
+## 2. 配置模型
+
+后端进程启动前设置缓存目录。首次准备权重需要联网。将示例路径换成后端已授权的非空普通话 WAV 和清晰照片。
+
+```powershell
+$env:MODELSCOPE_CACHE = Join-Path $PWD 'media/.cache/modelscope'
+& $py -X utf8 -m media.setup_clip
+& $py -X utf8 -m media asr .\sample.wav
+& $py -X utf8 -m media.smoke .\sample.wav .\sample.jpg
+```
+
+- FunASR 加载 paraformer-zh、fsmn-vad、ct-punc。服务进程必须沿用同一缓存目录。检查转写文字和时间戳均非空。
+- Chinese-CLIP 使用 OFA-Sys/chinese-clip-vit-base-patch16，由 setup_clip 固定版本并验证权重，目录为 `media/.cache/clip`。冒烟测试只验证转写、图片分析、基础生成和搜索。确认真实语义评分还要检查下方状态。
+- 本机实测 Python 3.10.11、FunASR 1.4.29、ModelScope 1.40.3、PyTorch 和 torchaudio 2.6.0、Transformers 5.20.2。仅使用基础功能时可按 [README](README.md) 安装最小依赖。
+
+## 3. 入库、生成与查询
+
+| 函数 | 参数 | 返回与处理 |
+|---|---|---|
+| `analyze(photo_path)` | 服务端本地图片路径 | 保存 quality、phash、fingerprint。quality 为 0 时禁选。fingerprint 依赖路径、大小和修改时间，跨上传去重需另设稳定标识。 |
+| `transcribe(wav_path)` | 16 kHz、单声道、PCM16 WAV | 返回 clean_text 和 timestamps_ms。时间为相对文件起点的毫秒对，标点不占时间戳，混读按模型 token。时间戳另存。 |
+| `generate_log(payload, *, image_paths=None, vectors=None, diagnostics=None, semantic_status=None)` | 单库快照和可选的授权路径映射等 | 返回 Journal 字典。状态与诊断写入调用方传入的独立字典。 |
+| `search(libraries, query)` | 已授权完整快照列表、关键词 | 返回照片命中列表，含 library_id、asset_id、voice_id、clean_text、link 和 folded 等。空查询或无匹配返回空列表。 |
+
+按[输入样例](p3/library.json)组装快照。库需要 id、name、assets 和 voices。照片需要 id、captured_at 及三项分析值。语音需要 id、recorded_at、asset_ids、binding_source 和 clean_text，可选 summary、keywords。ID 用字符串，时间带时区偏移，绑定方式为 auto 或 manual。只允许引用本库内的照片。禁止透传客户端文件路径、未授权素材和多余字段。
+
+```python
+from media import Library, Journal, generate_log, search
+
+def build(snapshot, authorized_paths, query):
+    Library.model_validate(snapshot)
+    status = {}
+    journal = generate_log(snapshot, image_paths=authorized_paths, semantic_status=status)
+    Journal.model_validate(journal)
+    return journal, status, search([snapshot], query)
+```
+
+`authorized_paths` 按照片 ID 映射到后端可信本地路径。使用路径提取时省略 vectors，显式传空字典会跳过提取。需要排查时另传 `diagnostics={}`，其键为语音和照片 ID 元组，不能直接作为 JSON 对象键。
+
+| 运行情况 | 处理方式 |
+|---|---|
+| semantic_used 为真且 fallback_reason 为空 | 语义评分正常。实拍选图验收必须满足这两个条件。 |
+| model_unavailable / no_vectors / incomplete_vectors | 分别检查模型缓存、授权路径与候选覆盖。部分组有语义分时仍可能报告 incomplete_vectors。记录降级原因。 |
+| 未传路径和向量 | 只用基础评分，状态为 false 和 null。 |
+| 空转写或推理异常 | 空转写提示补录。推理异常进入失败与重试流程，保留原音。 |
+| 快照非法、无原话、无可用图 | 捕获校验错误或 ValueError，返回可操作提示。核查引用、绑定和质量分。 |
+
+## 4. 渲染约定与待确认项
+
+以[输入结构](Library.schema.json)、[输出结构](Journal.schema.json)和[预期日志](p3/journal.json)为准。按 days、entries 和 asset_ids 原顺序渲染。full 表示单图，split 表示双图，text 为预留。按 voice_id 关联原话，输出 HTML 前转义文字。以主图当地日期分组，计数只含入选项。原始语音即使未入选也保留。
+
+待双方确认稳定文件标识、补录绑定规则、同日多段语音争用同一张照片时的展示策略、搜索链接跳转以及实际长图布局。首次交接不含 P3 服务或客户端。

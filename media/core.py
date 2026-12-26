@@ -31,7 +31,7 @@ def generate_log(payload, *, image_paths=None, vectors=None, diagnostics=None,
     if image_paths or vectors:
         bound = {a.id for group in candidates.values() for a in group}
         try:
-            if not vectors:
+            if vectors is None:
                 vectors = image_vectors({key: image_paths[key] for key in bound if key in image_paths})
             if not bound.intersection(vectors):
                 reason = "no_vectors"

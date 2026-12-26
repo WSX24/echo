@@ -69,6 +69,15 @@ class RankingTest(unittest.TestCase):
             with self.assertRaises(SemanticUnavailable):
                 _load.__wrapped__()
 
+    def test_explicit_empty_vectors_skip_extraction(self):
+        status = {}
+        with patch("media.semantic.image_vectors") as extract:
+            result = generate_log(self.data, image_paths={"a1": Path("a1.jpg")},
+                                  vectors={}, semantic_status=status)
+        extract.assert_not_called()
+        self.assertEqual(result, generate_log(self.data))
+        self.assertEqual(status, dict(semantic_used=False, fallback_reason="no_vectors"))
+
     def test_no_vectors(self):
         status = {}
         with patch("media.semantic.image_vectors", return_value={}):
