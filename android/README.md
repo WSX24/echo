@@ -31,3 +31,18 @@
 - [ ] A 库开启悬浮窗，B 库从应用内拍照，再从悬浮窗拍照，核对各自归属及返回路径。切换、取消、删除后检查列表与详情一致。
 - [ ] 普通拖动、原地长按、移出垃圾箱、命中松手、授权拒绝、后台切换、首次引导和补录上下限。
 - [ ] 使用 P3 实际地址和测试账号验证空库、断网重连、部分分片重试、原片取消、重复上传、录音绑定与详情 revision。使用一次真实出行素材联调。
+
+### 独立真机回归
+
+在 android 目录执行以下命令。QA 包名带 .qa 后缀，和日常应用分开。仅在设备本人同意拍照和录音、场景无隐私内容时运行。保持设备解锁，首次启动 QA 版，授予相机、麦克风和悬浮窗权限，服务地址留空。未授权悬浮窗会跳过跨库用例。
+
+```powershell
+.\gradlew.bat -PechoDeviceTest :app:assembleDebug :app:assembleDebugAndroidTest
+adb install -r -t app/build/outputs/apk/debug/app-debug.apk
+adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb shell am start -n com.wsx24.echo.qa/echo.Main
+# 按上述说明完成权限设置后运行
+adb shell am instrument -w com.wsx24.echo.qa.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+套件创建临时库并在测试后清除。普通内测版构建勿加 -PechoDeviceTest。详细结果与限制见 [真机记录](Redmi-P2.md)。

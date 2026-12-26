@@ -3,7 +3,7 @@ package echo
 import android.Manifest.permission.*
 import android.content.*
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
+import androidx.compose.ui.platform.testTag
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.*
@@ -201,30 +201,39 @@ class Main : ComponentActivity() {
                     if (auto && !enabled) toast("未开启麦克风，仅拍照")
                     burst = Burst()
                     round = Round(enabled)
+                    val entered = SystemClock.elapsedRealtimeNanos()
                     camera = true
-                    if (enabled) begin(null)
+                    if (enabled) begin(null, entered)
                 }
             }
         }
     }
 
-    private fun begin(id: String?) {
+    private fun begin(id: String?, entered: Long = SystemClock.elapsedRealtimeNanos()) {
         stopPlayer()
         manual = id
         val dir = library ?: return
         try {
             lateinit var active: Mic
-            active = Mic(dir,id) { error -> runOnUiThread {
+            active = Mic(dir,id,entered) { error, saved -> runOnUiThread {
                 writing--
-                if (mic === active) { mic = null; round.stop(false); manual = null }
+                if (mic === active) {
+                    timeout?.cancel()
+                    mic = null
+                    round.stop(false)
+                    manual = null
+                }
                 if (error != null) toast(error)
-                enqueue(dir)
+                if (saved) enqueue(dir) else drain()
                 version++
             } }
             active.start()
             writing++
             mic = active
-            if (id != null) timeout = lifecycleScope.launch { delay(60000); finishAudio() }
+            if (id != null) timeout = lifecycleScope.launch {
+                delay(60000)
+                if (mic === active) finishAudio(reason = "manual_limit")
+            }
         } catch (_: Exception) {
             round.stop(false)
             manual = null
@@ -250,9 +259,10 @@ class Main : ComponentActivity() {
         drain()
     }
 
-    override fun onStop() {
-        leave()
-        super.onStop()
+    override fun onPause() {
+        // Do not keep recording while the system animates the app into the background.
+        if (camera || mic != null || player != null) leave()
+        super.onPause()
     }
 
     private fun shoot() {
@@ -376,6 +386,7 @@ class Main : ComponentActivity() {
     @Composable private fun Libraries(active: String?) {
         var name by remember { mutableStateOf("") }
         var deleting by remember { mutableStateOf<File?>(null) }
+        var removing by remember { mutableStateOf(false) }
         Button({ settings = true }) { Text("设置") }
         OutlinedTextField(name,{ if (it.length <= 20) name = it },label = { Text("库名") })
         Button({
@@ -385,26 +396,39 @@ class Main : ComponentActivity() {
             version++
             library = dir
         },enabled = name.isNotBlank()) { Text("建库") }
-        val dirs = remember(version) { root.listFiles().orEmpty().filter { File(it,"name").exists() } }
+        val dirs = remember(version) {
+            root.listFiles().orEmpty().mapNotNull { dir ->
+                try {
+                    dir to File(dir,"name").readText()
+                } catch (_: java.io.IOException) {
+                    null
+                }
+            }
+        }
         LazyColumn {
-            items(dirs) { dir ->
+            items(dirs,key = { it.first.name }) { (dir,title) ->
                 val on = dir.name == active
-                TextButton({ library = dir }) { Text(File(dir,"name").readText() + if (on) " · 创建中" else "") }
+                TextButton({ library = dir }) { Text(title + if (on) " · 创建中" else "") }
                 Row {
-                    TextButton({ toggle(dir,!on) }) { Text(if (on) "取消创建中" else "设为当前创建中") }
-                    TextButton({ deleting = dir },enabled = !uploading && pending == 0 && writing == 0) { Text("删除") }
+                    TextButton({ toggle(dir,!on) },Modifier.testTag("toggle-${dir.name}")) { Text(if (on) "取消创建中" else "设为当前创建中") }
+                    TextButton({ deleting = dir },Modifier.testTag("delete-${dir.name}"),enabled = !uploading && pending == 0 && writing == 0) { Text("删除") }
                 }
             }
         }
         deleting?.let { dir ->
-            AlertDialog(onDismissRequest = { deleting = null },title = { Text("删除本地库及其照片和录音？") },
+            AlertDialog(onDismissRequest = { if (!removing) deleting = null },title = { Text("删除本地库及其照片和录音？") },
                 confirmButton = { Button({ lifecycleScope.launch {
+                    if (removing || uploading || pending != 0 || writing != 0) return@launch
+                    removing = true
+                    queue.remove(dir)
                     selectLibrary(dir.name,false)
-                    withContext(Dispatchers.IO) { dir.deleteRecursively() }
+                    val deleted = withContext(Dispatchers.IO) { dir.deleteRecursively() }
+                    if (!deleted) toast("部分文件删除失败")
+                    removing = false
                     deleting = null
                     version++
-                } }) { Text("删除") } },
-                dismissButton = { TextButton({ deleting = null }) { Text("取消") } })
+                } },enabled = !removing && !uploading) { Text("删除") } },
+                dismissButton = { TextButton({ deleting = null },enabled = !removing) { Text("取消") } })
         }
 
     }

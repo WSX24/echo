@@ -63,8 +63,9 @@ class Bubble : Service() {
         }
         val pos = params(false)
         try {
-            wm.addView(bin, params(true))
             wm.addView(icon, pos)
+            // Keep the non-touchable drop target visible above the dragged button.
+            wm.addView(bin, params(true))
         } catch (_: RuntimeException) {
             scope.launch { store.edit { it.remove(current) }; stopSelf() }
             return
@@ -78,6 +79,7 @@ class Bubble : Service() {
         val hold = Runnable {
             if (drag.hold(moved)) {
                 icon.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                bin.setBackgroundColor(0xffbe2634.toInt())
                 bin.visibility = View.VISIBLE
             }
         }
