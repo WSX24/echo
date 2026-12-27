@@ -8,15 +8,20 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-P4 = "51b5c62c82dc2e81f301c69b9727207b6e130dd6"
+P4 = "8fd014ffb19d62a8b5294eeab8f7d94501e1b9e8"
 REPO = "https://github.com/WSX24/echo.git"
 
 
 def pinned_media(directory):
-    # Fetch only if a shallow checkout lacks the reviewed commit. Do not switch
-    # branches, write into the source tree or depend on a moving feature ref.
+    # Reuse a local commit when available. A server-only archive has no Git
+    # metadata, so fetch into a temporary repo, never into a parent checkout.
     git = ["git", "-C", str(ROOT)]
-    if subprocess.run([*git, "cat-file", "-e", P4], stderr=subprocess.DEVNULL, check=False).returncode:
+    if not (ROOT / ".git").exists() or subprocess.run(
+        [*git, "cat-file", "-e", P4], stderr=subprocess.DEVNULL, check=False
+    ).returncode:
+        repo = directory / "source.git"
+        subprocess.run(["git", "init", "--bare", "--quiet", repo], check=True)
+        git = ["git", "-C", str(repo)]
         subprocess.run([*git, "fetch", "--no-tags", "--depth=1", "--no-write-fetch-head", REPO, P4], check=True)
     archive = directory / "media.zip"
     subprocess.run([*git, "archive", "--format=zip", "-o", archive, P4, "media"], check=True)

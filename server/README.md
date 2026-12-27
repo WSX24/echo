@@ -4,7 +4,10 @@
 
 ## 本地启动
 
-在 Git 仓库根目录用 PowerShell 执行，需要 Python 3.10、Git 和 uv。安装器优先使用同仓库的 `media`。P4 合入前，安装器从本地 Git 对象或公开仓库获取[固定版本 51b5c62](https://github.com/WSX24/echo/commit/51b5c62c82dc2e81f301c69b9727207b6e130dd6)，在临时目录打包并安装到虚拟环境。无需切换分支或设置 `PYTHONPATH`。此前使用独立工作树的终端请先清除旧的 P4 路径。
+在包含 `server/` 的根目录用 PowerShell 执行，需要 Python 3.10、Git 和 uv。两种安装方式都无需设置 `PYTHONPATH`。此前使用独立工作树的终端请先清除旧的 P4 路径。
+
+- **整仓库安装**　P4 已通过 [PR #8](https://github.com/WSX24/echo/pull/8) 合入 `dev`。安装器优先读取同仓库的 `media/pyproject.toml`，输出 `Using media from this checkout`。在根目录运行服务时，`media.__file__` 应指向本仓库的 `media/__init__.py`。
+- **独立安装**　仅检出或解压 `server/` 时，安装器使用 [P4 固定提交 8fd014f](https://github.com/WSX24/echo/commit/8fd014ffb19d62a8b5294eeab8f7d94501e1b9e8)。本地没有该提交或没有 `.git` 时，需要联网从公开仓库获取该提交。安装器在临时目录打包，安装到当前虚拟环境的 `site-packages`。
 
 ```powershell
 uv venv --python 3.10 .venv
@@ -82,6 +85,6 @@ $env:ECHO_TEST_SEMANTIC = '1'
 & $py -X utf8 -m unittest -v server.test_app.ApiTests.test_real_asr_from_reassembled_wav server.test_app.ApiTests.test_shared_photo_with_p4_and_authorized_paths
 ```
 
-双日用例使用三张候选照片和三段录音，验证同一主图下两条补录均保留、整份日志只显示两张图。P4 的 `51b5c62` 会省略没有独立配图的原话，P3 在校验后仅为存在唯一明确主图绑定的原话补齐展示。若 P4 已返回共享条目，P3 保留原顺序。长图、只读页和离线 PDF 复用同一模板。
+双日用例使用三张候选照片和三段录音，验证同一主图下两条补录均保留、整份日志只显示两张图。P4 输出共享条目，P3 按原顺序展示。独立 `text` 单图先显示文字，仅当续条与上一组相邻、时间相同且唯一图片 ID 等于该组主图 ID 时才追加原话。长图、只读页和离线 PDF 复用同一模板。
 
-基于 `e198154` 的真机联调在一台 Xiaomi 14 Pro 上通过 USB 实际发起七个 HTTP 接口，验证 51.50 MiB 原片、缺片补传、连接中断后的同键重试、FunASR 转写、搜索和 2160 × 2466 像素长图。手机 Chrome 确认了原片清除后分享页的中文和配图显示。P2 App 采集链和可由手机访问的 HTTPS 部署仍待验收。
+基于 `e198154` 的真机联调在一台 Xiaomi 14 Pro 上通过 USB 实际发起七个 HTTP 接口，验证 51.50 MiB 原片、缺片补传、连接中断后的同键重试、FunASR 转写、搜索和 2160 × 2466 像素长图。手机 Chrome 确认了原片清除后分享页的中文和配图显示。`2091d9f` 另用电脑脚本通过临时 HTTPS 入口验证了七个接口。P2 App 完整采集链、三品牌真机、真实出行素材和正式公网部署仍待验收。

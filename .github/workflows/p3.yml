@@ -26,11 +26,40 @@ jobs:
           python-version: '3.10'
       - name: Install P3 and P4
         run: |
+          unset PYTHONPATH
           python -m pip install uv
           python -m venv .venv
           .venv/bin/python -m server.install --test
+          .venv/bin/python - <<'PY'
+          import media
+          from pathlib import Path
+          print(media.__file__)
+          assert Path(media.__file__).resolve() == Path("media/__init__.py").resolve()
+          PY
           .venv/bin/python -m playwright install --with-deps chromium --only-shell
       - name: Test APIs, worker recovery, rendering and media contracts
         run: |
+          unset PYTHONPATH
           .venv/bin/python -m unittest -v server.test_app
           .venv/bin/python -m unittest -v media.test_handoff
+      - name: Verify pinned P4 in a standalone server archive
+        run: |
+          unset PYTHONPATH
+          standalone=$(mktemp -d)
+          git archive HEAD server | tar -x -C "$standalone"
+          cd "$standalone"
+          python -m venv .venv
+          .venv/bin/python -m server.install --test
+          .venv/bin/python - <<'PY'
+          import media
+          import sys
+          from pathlib import Path
+          from server.journal import groups
+          package = Path(media.__file__).resolve().parent
+          print(package)
+          assert package.is_relative_to(Path(sys.prefix).resolve())
+          doc = media.Journal.model_validate_json((package / "p3/text.json").read_bytes())
+          rows = groups(doc.model_dump(mode="json")["days"][0]["entries"])
+          assert (doc.photo_count, doc.voice_count) == (1, 2)
+          assert len(rows) == 1 and len(rows[0]) == 2
+          PY
