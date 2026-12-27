@@ -54,7 +54,7 @@ class Entry(Contract):
     voice_id: Id
     text: Id
     layout: Literal["full", "split", "text"] = Field(
-        description="full/split reserve distinct photos. text continues the preceding primary photo at the same time.")
+        description="full: single, split: pair. text: text-first single unless it follows the same primary ID and time within a day, then caption only.")
     asset_ids: list[Id] = Field(min_length=1, max_length=2)
 
     @model_validator(mode="after")
@@ -73,10 +73,10 @@ class Day(Contract):
         shown = set()
         primary = None
         for entry in self.entries:
-            if entry.layout == "text":
-                if (entry.asset_ids[0], entry.time) != primary:
-                    raise ValueError("shared caption must follow its primary photo")
+            if entry.layout == "text" and (entry.asset_ids[0], entry.time) == primary:
                 continue
+            if entry.layout == "text" and entry.asset_ids[0] in shown:
+                raise ValueError("shared caption must follow its primary photo")
             if shown.intersection(entry.asset_ids):
                 raise ValueError("repeated photo")
             primary = (entry.asset_ids[0], entry.time)

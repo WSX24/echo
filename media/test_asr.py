@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from media.asr import _review_paper_insert, _refine_releases, _split_internal_pause, _refine_ends, _review_suffix, transcribe
+from media.asr import _refine_releases, _split_internal_pause, _refine_ends, _review_suffix, transcribe
 
 
 class AlignmentTests(unittest.TestCase):
@@ -63,19 +63,54 @@ class AlignmentTests(unittest.TestCase):
             else:
                 self.assertTrue(740 <= spans[0][1] <= 800)
 
-    def test_paper_insert_context(self):
-        for phrase, expected in [
-            ("把一张邮票加在课本里", "把一张邮票夹在课本里"),
-            ("把书签加进了，笔记本中", "把书签夹进了笔记本中"),
-            ("把照片加进了相册", "把照片加进了相册"),
-            ("把投票加到了书里", "把投票加到了书里"),
-            ("把电影票加进了收藏夹", "把电影票加进了收藏夹"),
-            ("把糖加进了茶里", "把糖加进了茶里"),
-        ]:
+    def test_homophones_are_not_rewritten(self):
+        for phrase in ("把车票加进了，书里", "不要把书签加进电子书里", "把邮票加进这本杂志里"):
             times = [[i*100, (i+1)*100] for i in range(sum(c.isalnum() for c in phrase))]
-            result = dict(clean_text=phrase, timestamps_ms=times)
-            _review_paper_insert(result)
-            self.assertEqual(result, dict(clean_text=expected, timestamps_ms=times))
+            self.assertEqual(self.decode(np.zeros(32000), phrase, times)["clean_text"], phrase)
+
+    def decode(self, pcm, text, spans):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "test.wav"
+            with wave.open(str(path), "wb") as f:
+                f.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                f.writeframes(pcm.astype("<i2").tobytes())
+            with patch("media.asr._model") as model:
+                model.return_value.generate.return_value = [dict(text=text, timestamp=spans)]
+                return transcribe(path)
+
+    def test_early_and_late_end_short_and_mixed(self):
+        # The acoustic transition is known independently of the mocked decoder.
+        x = np.zeros(19200)
+        x[:9600] = 4000
+        x[9600:13600] = 800 * np.sin(2*np.pi*200*np.arange(4000)/16000)
+        for text in ("啊", "你好", "早上好", "一路平安", "看NBA比赛"):
+            for scale in (1, .1):
+                for end in (650, 1050):
+                    with self.subTest(text=text, scale=scale, end=end):
+                        count = 4 if "NBA" in text else len(text)
+                        spans = [[i*100, (i+1)*100] for i in range(count-1)]
+                        spans.append([max(200, (count-1)*100), end])
+                        got = self.decode(x*scale, text, spans)["timestamps_ms"]
+                        self.assertEqual(len(got), count)
+                        self.assertLess(abs(got[-1][1]-850), 150)
+
+    def test_no_extension_for_click_noise_or_new_phrase(self):
+        for duration, gap in [(10, 0), (400, 0), (160, 60)]:
+            x = np.zeros(19200, dtype=np.int16)
+            x[:9600] = 4000
+            pos = (600+gap)*16
+            x[pos:pos+duration*16] = np.tile([-550, 550], duration*8)
+            spans = [[200, 600]]
+            _refine_ends(x, spans)
+            self.assertLessEqual(spans[0][1], 600)
+
+    def test_broadband_noise_burst_is_not_a_vowel(self):
+        x = np.zeros(19200, dtype=np.int16)
+        x[:9600] = 4000
+        x[9600:13600] = np.random.default_rng(7).normal(0, 550, 4000)
+        spans = [[200, 650]]
+        _refine_ends(x, spans)
+        self.assertLessEqual(spans[0][1], 650)
 
     def test_faint_final_syllable_after_loud_speech(self):
         x = np.zeros(16000, dtype=np.int16)

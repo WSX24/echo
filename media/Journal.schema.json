@@ -43,7 +43,7 @@
           "type": "string"
         },
         "layout": {
-          "description": "full/split reserve distinct photos. text continues the preceding primary photo at the same time.",
+          "description": "full: single, split: pair. text: text-first single unless it follows the same primary ID and time within a day, then caption only.",
           "enum": [
             "full",
             "split",

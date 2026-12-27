@@ -95,6 +95,18 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(search([self.lib], "安静")[0]["more_voices"], 1)
         self.assertEqual(generate_log(self.lib)["photo_count"], 1)
 
+    def test_text_first_and_continuations(self):
+        out = generate_log(self.lib)
+        rows = out["days"][0]["entries"]
+        rows[0]["layout"] = "text"
+        Journal.model_validate(out)
+        rows.append(dict(rows[0], voice_id="v2", text="另一句"))
+        out["voice_count"] = 2
+        Journal.model_validate(out)
+        rows[1]["time"] = "01:23" if rows[0]["time"] != "01:23" else "02:34"
+        with self.assertRaises(ValueError):
+            Journal.model_validate(out)
+
     def test_shared_photo_retains_each_source_once(self):
         self.lib["voices"].append(dict(self.voice, id="v2", clean_text="第二条"))
         out = generate_log(self.lib)

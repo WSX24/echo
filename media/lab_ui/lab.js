@@ -93,15 +93,21 @@ async function generate(){
  node.replaceChildren(el("h3",j.title),el("small",j.photo_count+" 张照片 · "+j.voice_count+" 条原话 · "+(lib.voices.length-j.voice_count)+" 条未入选"));
  for(const d of j.days){
   node.append(el("h4",d.date));
+  let primary=null;
   for(const e of d.entries){
-   if(e.layout!=="text"){
-    const holder=el("div",null,e.layout==="split"?"pair":"");
-    e.asset_ids.forEach(id=>holder.append(image(id)));
-    node.append(holder,el("time",e.time));
-   }
    const quote=el("blockquote",e.text);
    quote.dataset.voiceId=e.voice_id;
-   node.append(quote);
+   const textFirst=e.layout==="text";
+   if(textFirst && primary && primary.time===e.time && primary.asset_ids[0]===e.asset_ids[0]){
+    node.append(quote);
+    continue;
+   }
+   primary=e;
+   const holder=el("div",null,e.layout==="split"?"pair":"");
+   e.asset_ids.forEach(id=>holder.append(image(id)));
+   const time=el("time",e.time);
+   if(textFirst) node.append(time,quote,holder);
+   else node.append(holder,time,quote);
   }
  }
  const info=el("details");info.open=true;info.append(el("summary","选图明细"),el("p","主选分由时间、质量、多样性和可用的语义分组成。语义分在同组内比较，最高 0.2，不能当成匹配概率。补选时会重新计算多样性。"));

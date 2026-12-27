@@ -36,6 +36,38 @@ def parse_result(results):
     return {"clean_text": text, "timestamps_ms": spans}
 
 
+def _early_release(frames, start, end, floor, loud):
+    """Extend only through connected energy that settles into measured quiet."""
+    cut = end // 10
+    if end - start < 60 or cut + 12 > len(frames):
+        return None
+    # AC levels exclude DC offsets. Require energy across the decoder boundary.
+    levels = np.std(frames[cut - 5:cut + 40].astype(np.float32), axis=1)
+    gate = max(2 * floor, .08 * loud, 20)
+    if np.count_nonzero(levels[:5] > gate) < 4:
+        return None
+    active = levels[5:] > gate
+    # Stop before a separated click or a new phrase. A sustained background
+    # without a quiet interval is insufficient evidence to move the boundary.
+    breaks = np.flatnonzero(np.convolve((~active).astype(int), np.ones(4), "valid") == 4)
+    if not len(breaks):
+        return None
+    stop = int(breaks[0])
+    if not 8 <= stop <= 32 or active[:stop].mean() < .8:
+        return None
+    if np.median(levels[5:5 + stop]) > .5 * loud:
+        return None
+    # Brief broadband noise can also have a clean end. Only extend a
+    # periodic release, with evidence from the first and last 40 ms.
+    for window in (frames[cut:cut + 4], frames[cut + stop - 4:cut + stop]):
+        signal = window.astype(np.float64).ravel()
+        signal -= signal.mean()
+        corr = np.correlate(signal, signal, mode="full")[len(signal)-1:]
+        if corr[0] <= 0 or corr[40:201].max() < .45 * corr[0]:
+            return None
+    return (cut + stop + 2) * 10
+
+
 def _refine_ends(pcm, spans):
     """Use sustained speech near pauses, leaving continuous speech unchanged."""
     frames = pcm[:len(pcm) // 160 * 160].reshape(-1, 160)
@@ -54,6 +86,11 @@ def _refine_ends(pcm, spans):
             continue
         if i + 1 < len(spans) and limit - end < 100:
             continue
+        if i == len(spans) - 1:
+            extended = _early_release(frames, start, end, floor, loud)
+            if extended is not None:
+                spans[i][1] = extended
+                continue
         last = None
         for k in range(start // 10, min(len(active), (end + 240) // 10, limit // 10)):
             if active[k]:
@@ -191,21 +228,6 @@ def _review_suffix(model, pcm, result):
         result["clean_text"] = candidates[0][1]
 
 
-# Restrict the homophone to a physical sheet placed between pages.
-# Avoid changing digital actions such as adding a photo to an album.
-_PAPER_INSERT = re.compile(
-    r"(把(?:这|那|一)?(?:张|枚|片)?(?:(?:车|门|邮|机|火车|电影)?票|纸条|书签|明信片|卡片|叶子|树叶|干花))"
-    r"加((?:进|到|在)了?)[，,]?(?=(?:这本|那本|一本)?(?:书|课本|笔记本|日记本|杂志)(?:里|中|页|的两页之间))"
-)
-
-
-def _review_paper_insert(result):
-    """Keep the original time axis and only replace a single spoken character."""
-    text = result["clean_text"]
-    if sum(c.isalnum() for c in text) == len(result["timestamps_ms"]):
-        result["clean_text"] = _PAPER_INSERT.sub(r"\1夹\2", text)
-
-
 def transcribe(path):
     """Read local PCM16 WAV. Timestamps refer to spoken tokens, excluding punctuation."""
     with wave.open(str(path), "rb") as audio:
@@ -221,7 +243,6 @@ def transcribe(path):
             _review_suffix(model, pcm, result)
         except (OSError, RuntimeError, ValueError, KeyError, wave.Error):
             logging.getLogger(__name__).warning("ASR suffix review unavailable, keeping original")
-    _review_paper_insert(result)
     _refine_ends(pcm, result["timestamps_ms"])
     _split_internal_pause(pcm, result["timestamps_ms"])
     if re.fullmatch(r"[一-鿿]+", "".join(c for c in result["clean_text"] if c.isalnum())):

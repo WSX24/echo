@@ -17,7 +17,7 @@ uv pip check --python $py
 & $py -B -X utf8 -m media search media/example.json --query 安静
 ```
 
-预期 54 项测试通过。双日样例“泉州两日”包含 3 张图、2 段语音。首日 14:32 为 a1 单图，次日 09:02 依次为 a2、a3。搜索命中 a1。此处使用虚构数据，无需模型权重。
+P4 单独运行发现 65 项，其中 1 项模板测试需同仓库 P3，缺少时跳过。双日样例“泉州两日”包含 3 张图、2 段语音。首日 14:32 为 a1 单图，次日 09:02 依次为 a2、a3。搜索命中 a1。此处使用虚构数据，无需模型权重。
 
 ## 2. 配置模型
 
@@ -68,22 +68,22 @@ def build(snapshot, authorized_paths, query):
 
 ## 4. 渲染约定与待确认项
 
-以[输入结构](Library.schema.json)、[输出结构](Journal.schema.json)和[预期日志](p3/journal.json)为准。按 days、entries 和 asset_ids 原顺序渲染。full 表示单图，split 表示双图，text 表示共享主图。按 voice_id 关联原话，输出 HTML 前转义文字。以主图当地日期分组，计数只含入选项。原始语音即使未入选也保留。
+以[输入结构](Library.schema.json)、[输出结构](Journal.schema.json)和[预期日志](p3/journal.json)为准。按 days、entries 和 asset_ids 原顺序渲染。full 表示单图，split 表示双图，text 默认文字在前。按 voice_id 关联原话，输出 HTML 前转义文字。以主图当地日期分组，计数只含入选项。无合格图且不能共享时明确报错，保留原始语音。
 
-待双方确认稳定文件标识、补录绑定规则、同日多段语音争用同一张照片时的展示策略、搜索链接跳转以及实际长图布局。首次交接不含 P3 服务或客户端。
+已验证共享主图、搜索定位和本地长图。客户端稳定文件指纹和真机流程待验证。
 
 
 ## 共享主图联调
 
-共享配图展示约定：优先分配不同主图。多条原话只能共用同一主图时，首条正常展示，后续各用一条 layout=text 紧跟对应主图并引用同一图片 ID，保留各自 voice_id、原文及主图时间。photo_count 按不同图片 ID 计数，voice_count 按原话条数计数。同一主图只展示一次，时间只显示一次。每条原话单独转义展示，按 voice_id 关联语音。P3 模板需同步支持此规则。无合格图或仅有相似图且不能引用同一主图时，明确报错并提示调整绑定。
+每天重新分组。仅当 text 紧接上一组、时间相同且唯一图片 ID 等于该组第一张图时，才作为续条，只追加原话。其余 text 开始文字在前的独立单图组。同日禁止再次展示已用图，包括非相邻复用、跨时间复用和复用双图的副图。示例见 [text.json](p3/text.json)。优先分配不同主图。多条原话只能共用同一主图时，首条正常展示，后续各用一条 layout=text 紧跟对应主图并引用同一图片 ID，保留各自 voice_id、原文及主图时间。photo_count 按不同图片 ID 计数，voice_count 按原话条数计数。同一主图只展示一次，时间只显示一次。每条原话单独转义展示，按 voice_id 关联语音。P3 7a4a024 的分组与模板支持此规则。无合格图或仅有相似图且不能引用同一主图时，明确报错并提示调整绑定。
 
 ## P3 任务调用与结果
 
-下表对应 2091d9f 及单独交付的 P3 补丁。原版 worker 尚未传入授权图片路径，原模板仍会重复绘制共享主图。
+下表对应 P3 7a4a024 与同仓库 P4。P3 单独安装仍固定 51b5c62。先合入 P4，再将 dev 同步到 P3，按[复验说明](ACCEPTANCE.md)重装，确认加载同仓库 media 后再评审 P3。
 
 | 调用处 | 结果与异常 |
 |---|---|
 | worker.generate 调用 analyze | 原图质量分和感知哈希用于本次库快照，稳定指纹来自上传登记。失败映射为 ANALYSIS_FAILED。 |
 | worker.transcribe 调用 transcribe | 写入 voices 的原话、时间戳及状态。空文字标记 silent，异常进入 ASR_FAILED。 |
-| worker.generate 调用 generate_log | 补丁单独传入服务端授权的 sources 和 semantic_status，日志记录语义使用及降级。校验后渲染到 artifacts，缺图提示 MISSING_ORIGINALS，无可用绑定提示 NO_USABLE_PHOTO，渲染错误为 RENDER_FAILED。 |
+| worker.generate 调用 generate_log | worker 传入服务端授权的 sources 和 semantic_status，日志记录语义使用及降级。校验后渲染到 artifacts，缺图提示 MISSING_ORIGINALS，无可用绑定提示 NO_USABLE_PHOTO，渲染错误为 RENDER_FAILED。 |
 | catalog.search 调用 search | 只查询当前用户可见快照，命中结果随接口返回，不单独持久化。无结果返回空列表。 |
