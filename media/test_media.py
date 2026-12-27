@@ -95,6 +95,38 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(search([self.lib], "安静")[0]["more_voices"], 1)
         self.assertEqual(generate_log(self.lib)["photo_count"], 1)
 
+    def test_shared_photo_retains_each_source_once(self):
+        self.lib["voices"].append(dict(self.voice, id="v2", clean_text="第二条"))
+        out = generate_log(self.lib)
+        self.assertEqual((out["photo_count"], out["voice_count"]), (1, 2))
+        rows = out["days"][0]["entries"]
+        self.assertEqual([(r["voice_id"], r["text"], r["layout"]) for r in rows],
+                         [("v1", self.voice["clean_text"], "full"), ("v2", "第二条", "text")])
+        rows[1]["layout"] = "full"
+        with self.assertRaises(ValueError):
+            Journal.model_validate(out)
+
+    def test_shared_captions_stay_together_at_same_minute(self):
+        self.add("b")
+        self.voice["asset_ids"] = ["a1"]
+        self.lib["voices"].extend([
+            dict(self.voice, id="v2", asset_ids=["b"]),
+            dict(self.voice, id="v3", clean_text="另一句"),
+            dict(self.voice, id="v4", clean_text="第三句")])
+        out = generate_log(self.lib)
+        rows = out["days"][0]["entries"]
+        self.assertEqual([r["voice_id"] for r in rows], ["v1", "v3", "v4", "v2"])
+        self.assertEqual((out["photo_count"], out["voice_count"]), (2, 4))
+        rows[2], rows[3] = rows[3], rows[2]
+        with self.assertRaisesRegex(ValueError, "primary photo"):
+            Journal.model_validate(out)
+
+    def test_unusable_binding_cannot_disappear(self):
+        self.add("bad", quality=0)
+        self.lib["voices"].append(dict(self.voice, id="v2", asset_ids=["bad"]))
+        with self.assertRaisesRegex(ValueError, "v2"):
+            generate_log(self.lib)
+
     def test_register(self):
         index = {}
         a = Photo(**self.photo)
@@ -155,7 +187,11 @@ class ContractTests(unittest.TestCase):
             recordings=[dict(case_id=str(i), wav="demo.wav", spoken="好", timestamps_ms=[[0, 200]])
                         for i in range(10)])
         self.assertFalse(evaluate({})["passed"])
-        with patch("media.evaluate.transcribe") as asr:
+        for pair in cases["pairs"]:
+            pair["image_paths"] = {"a1": "example.json"}
+        with (patch("media.evaluate.transcribe") as asr,
+              patch("media.semantic.image_vectors", return_value={"a1": 1}),
+              patch("media.semantic.similarities", return_value={"v1": {"a1": .2}})):
             asr.return_value = dict(clean_text="好。", timestamps_ms=[[0, 349]])
             for case in cases["pairs"][14:]:
                 case["acceptable_ids"] = ["other"]

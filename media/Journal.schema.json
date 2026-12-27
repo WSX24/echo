@@ -43,6 +43,7 @@
           "type": "string"
         },
         "layout": {
+          "description": "full/split reserve distinct photos. text continues the preceding primary photo at the same time.",
           "enum": [
             "full",
             "split",
@@ -108,6 +109,7 @@
       "type": "array"
     },
     "photo_count": {
+      "description": "Number of distinct photo IDs",
       "title": "Photo Count",
       "type": "integer"
     },

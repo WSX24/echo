@@ -53,7 +53,8 @@ class Entry(Contract):
     time: str = Field(pattern=r"^([01]\d|2[0-3]):[0-5]\d$")
     voice_id: Id
     text: Id
-    layout: Literal["full", "split", "text"]
+    layout: Literal["full", "split", "text"] = Field(
+        description="full/split reserve distinct photos. text continues the preceding primary photo at the same time.")
     asset_ids: list[Id] = Field(min_length=1, max_length=2)
 
     @model_validator(mode="after")
@@ -69,9 +70,17 @@ class Day(Contract):
 
     @model_validator(mode="after")
     def unique_images(self):
-        ids = [i for e in self.entries for i in e.asset_ids]
-        if len(ids) != len(set(ids)):
-            raise ValueError("repeated photo")
+        shown = set()
+        primary = None
+        for entry in self.entries:
+            if entry.layout == "text":
+                if (entry.asset_ids[0], entry.time) != primary:
+                    raise ValueError("shared caption must follow its primary photo")
+                continue
+            if shown.intersection(entry.asset_ids):
+                raise ValueError("repeated photo")
+            primary = (entry.asset_ids[0], entry.time)
+            shown.update(entry.asset_ids)
         return self
 
 
@@ -80,7 +89,7 @@ class Journal(Contract):
     library_id: Id
     title: Id
     date_range: tuple[date, date]
-    photo_count: int
+    photo_count: int = Field(description="Number of distinct photo IDs")
     voice_count: int
     days: list[Day] = Field(min_length=1)
 
@@ -92,6 +101,6 @@ class Journal(Contract):
             raise ValueError("invalid dates")
         if len(entries) != self.voice_count or len({e.voice_id for e in entries}) != len(entries):
             raise ValueError("invalid voices")
-        if sum(len(e.asset_ids) for e in entries) != self.photo_count:
+        if len({i for e in entries for i in e.asset_ids}) != self.photo_count:
             raise ValueError("invalid photo count")
         return self

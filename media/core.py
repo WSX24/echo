@@ -17,7 +17,7 @@ def score(photo, voice, selected, relevance=0.):
 
 def generate_log(payload, *, image_paths=None, vectors=None, diagnostics=None,
                  semantic_status=None):
-    """Optional trusted images or precomputed features. Journal schema is unchanged."""
+    """Optional trusted images or precomputed features. Preserve each nonblank source voice."""
     lib = Library.model_validate(payload)
     photos = {a.id: a for a in lib.assets}
     voices = [v for v in lib.voices if v.clean_text.strip()]
@@ -74,16 +74,25 @@ def generate_log(payload, *, image_paths=None, vectors=None, diagnostics=None,
                 chosen.append(a)
                 used[a.captured_at.date()].append(a)
     days = defaultdict(list)
+    captions = defaultdict(list)
+    # Only reuse an exact binding when an independent primary was unavailable.
+    primaries = {group[0].id for group in picks.values() if group}
     for v in voices:
         group = picks[v.id]
-        if not group:
-            continue
+        shared = not group
+        if shared:
+            options = [a for a in candidates[v.id] if a.id in primaries]
+            if not options:
+                raise ValueError(f"原话 {v.id} 没有可用的独立或共享配图，请调整绑定")
+            group = [min(options, key=lambda a: (
+                -score(a, v, [], relevance.get((v.id, a.id), 0.)), a.captured_at, a.id))]
         stamp = group[0].captured_at
-        days[stamp.date()].append(dict(time=stamp.strftime("%H:%M"), voice_id=v.id,
+        captions[group[0].id].append(dict(time=stamp.strftime("%H:%M"), voice_id=v.id,
                                        text=v.clean_text, asset_ids=[a.id for a in group],
-                                       layout="split" if len(group) == 2 else "full"))
-    if not days:
-        raise ValueError("没有可用的配图")
+                                       layout="text" if shared else "split" if len(group) == 2 else "full"))
+    for key, rows in captions.items():
+        rows.sort(key=lambda row: row["layout"] == "text")
+        days[photos[key].captured_at.date()].extend(rows)
     return Journal(library_id=lib.id, title=lib.name, date_range=(min(days), max(days)),
                    photo_count=sum(map(len, picks.values())),
                    voice_count=sum(map(len, days.values())),

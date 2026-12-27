@@ -90,7 +90,7 @@ $env:MODELSCOPE_CACHE = "$PWD/media/.cache/modelscope"
 & $py -X utf8 -m media photo photo.jpg
 ```
 
-转写后的时间修正使用 10 毫秒音量帧，只在停顿或句尾调整结束点。对不超过 30 秒的短录音，若至少六个汉字后仅有一个拉丁字母，会再以 0.95 和 1.05 倍速识别。仅当两次给出相同汉字、前文和字数匹配时采用复核文字，保留原速时间轴。临时 WAV 在复核后清理。这是针对已知误识别的保守补丁。两次变速也可能把真实拉丁尾词一致误识为汉字，目前缺少独立混读录音的验证。弱读和背景噪声也可能影响结果。
+转写后的时间修正使用 10 毫秒音量帧，只在停顿或句尾调整结束点。对不超过 30 秒的短录音，若至少六个汉字后仅有一个拉丁字母，会再以 0.95 和 1.05 倍速识别。仅当两次给出相同汉字、前文和字数匹配时采用复核文字，保留原速时间轴。临时 WAV 在复核后清理。这是针对已知误识别的保守补丁。两次变速也可能把真实拉丁尾词一致误识为汉字，本次真人测试中句尾 A、B 均保留为小写字母，NBA 按一个时间段输出。另有针对纸质物品放进书页的同音字纠错规则，电子书等语境可能误改。弱读和背景噪声也可能影响结果。
 
 ## P3 接入
 
@@ -121,7 +121,7 @@ hits = search(authorized_snapshots, "安静")
 - 入库时调用 analyze，返回 quality（0–1，0 禁选）、phash（16 位十六进制）和 fingerprint。指纹按路径、字节数和修改时间计算。上传后路径会变，建议 P2 提供原文件稳定指纹，由 P3 在当前用户范围内建立唯一约束，重复上传只加库关联。register 仅演示内存复用，不负责写库。相似图保留原片，选图时按 pHash 汉明距离 ≤5 排除。
 - transcribe 接受 16kHz 单声道 PCM16 WAV。返回 clean_text 和 timestamps_ms（相对录音起点的 [开始,结束] 毫秒数组，标点无时间戳，混合语言以模型 token 为准）。空文本进待补声。模型加载或推理失败应由队列标记失败并重试。不能把失败当静音。P3 可单独保存时间戳，不传入日志快照。
 - 生成输入见 [example.json](example.json) 和 [Library.schema.json](Library.schema.json)。ID 是字符串，时间用带偏移的 ISO 8601。每条语音列出本库绑定照片，自动绑定按整轮，补录用 manual。P3 先过滤已删除、未授权素材，跨库引用会被拒绝。
-- 输出见 [data.json](../log/data.json) 和 [Journal.schema.json](Journal.schema.json)。P3 按 asset_ids 顺序在当前库解析图片，按 text 原话做 HTML 转义，避免暴露本地路径。full 单图、split 双图、text 单图文字优先（预留）。日期范围和计数仅统计入选项。Pydantic 额外校验日期、计数和重复图。空库、无原话或无可用配图抛 ValueError。
+- 输出见 [data.json](../log/data.json) 和 [Journal.schema.json](Journal.schema.json)。P3 按 asset_ids 顺序在当前库解析图片，按 text 原话做 HTML 转义，避免暴露本地路径。full 单图、split 双图、text 共享主图。日期范围和计数仅统计入选项。Pydantic 额外校验日期、计数和重复图。空库、无原话或无可用配图抛 ValueError。
 - 每段语音先选主图，候选少者优先，等量时手动绑定优先。仅用绑定图，时间邻近权重 0.4、质量 0.25、多样性 0.15。补录忽略时间差。长句（≥24 字符）或可用图≥4 再尝试第二张。按主图拍摄当地日期分组。发生冲突且无剩余合格图时，该条不入日志，原始语音保留。P3 可比对 voice_id 查看未入选项。
 - search 接收已授权库快照列表和关键词，匹配原话、摘要、关键词、库名和日期。按照片返回 library_id、library_name、asset_id、date、voice_id、clean_text、more_voices、link、folded。每段语音第 3 张携带剩余结果，前端可用 folded 长度显示 +N。高亮由前端按原话和关键词绘制。无命中返回空列表。
 
@@ -129,7 +129,7 @@ hits = search(authorized_snapshots, "安静")
 
 1. P2/P3 确认 WAV 封装、原文件指纹和带时区时间，以及 dawn/morning/afternoon/evening 枚举。
 2. P3 确认按 asset_ids 取图、计数按入选项计算，并以 log/data.json 跑一次真实渲染。若已有未提交模板，先对齐字段。
-3. 确认多条原话只有一张合格图时是否改为合并原话。当前优先保证当天图片不重复。
+3. 共享配图展示约定：优先分配不同主图。多条原话只能共用同一主图时，首条正常展示，后续各用一条 layout=text 紧跟对应主图并引用同一图片 ID，保留各自 voice_id、原文及主图时间。photo_count 按不同图片 ID 计数，voice_count 按原话条数计数。同一主图只展示一次，时间只显示一次。每条原话单独转义展示，按 voice_id 关联语音。P3 模板需同步支持此规则。无合格图或仅有相似图且不能引用同一主图时，明确报错并提示调整绑定。
 4. 真人验收需 10 条普通话录音及人工字级起止标注、20 组人工认可配图。比较逐字起止误差 <150ms，配对至少 14/20。合成语音和单元测试均不计入该指标。
 
 ## 人工标注复测
@@ -150,6 +150,7 @@ hits = search(authorized_snapshots, "安静")
       "voices": [{"id":"v1","recorded_at":"2026-11-02T14:31:57+08:00","asset_ids":["a1"],"binding_source":"auto","clean_text":"好"}]
     },
     "voice_id": "v1",
+    "image_paths": {"a1": "photos/a1.jpg"},
     "acceptable_ids": ["a1"]
   }],
   "recordings": [{
@@ -162,7 +163,7 @@ hits = search(authorized_snapshots, "安静")
 ```
 
 顶层 pairs 数组的每项含 library（完整 example.json 对象）、voice_id 和 acceptable_ids（可接受的照片 ID 列表）。
-如需评测图文匹配，在对应 pair 加入 image_paths，按资产 ID 指向样本目录内的图片相对路径，并使用 analyze 更新质量分。此模式遇到模型或合格候选缺失会报错，以免把基础模式当作语义评测结果。
+默认正式模式 acceptance 要求每个 pair 提供非空 image_paths，覆盖全部有原话绑定且质量大于零的图片，按资产 ID 指向样本目录内的图片相对路径，并使用 analyze 更新质量分。此模式遇到模型或合格候选缺失会报错，每组必须满足 semantic_used=true 且 fallback_reason=null。仅测试基础评分时显式加 --mode baseline，此时忽略图片路径，passed 恒为 false。
 recordings 数组每项含 wav（相对路径）、spoken（无标点、无空格的人工原文）和 timestamps_ms（逐字起止毫秒对）。
 每组所有入选图均需在可接受列表内。文字或时间戳数量不符记为 null，不能通过。
 仅在恰好 20 组配图和 10 条语音都满足上面的标准时返回 passed=true。请自行确保标注样本独立。

@@ -60,14 +60,110 @@ def _refine_ends(pcm, spans):
                 last = (k + 1) * 10
             elif last is not None and k * 10 >= max(start + 200, last + 120):
                 break
+        # A loud earlier syllable can mask a softer final vowel. Use a
+        # local noise reference only when the decoder left a quiet tail.
+        threshold = max(2 * floor, .08 * loud)
+        if i == len(spans) - 1 and end - start >= 300:
+            stop = end // 10
+            noise = rms[stop - 12:stop]
+            local = np.median(noise) if len(noise) == 12 else floor
+            if local <= floor and np.max(noise) <= max(2 * local, floor):
+                threshold = max(2 * local, .08 * loud)
+                if last is None:
+                    first = (start + 9) // 10
+                    levels = np.std(frames[first:stop].astype(np.float32), axis=1)
+                    # Require a sustained onset, not a click in trailing silence.
+                    runs = np.convolve((levels > threshold).astype(int), np.ones(6), "valid")
+                    voiced = np.flatnonzero(runs >= 5)
+                    if len(voiced) and voiced[0] < 18 and np.all(np.diff(voiced) <= 6):
+                        last = int(first + voiced[-1] + 6) * 10
         if last is None:
             continue
         # Retain weak release sounds. Only extend into gaps, never into another token.
         if i + 1 < len(spans):
             if last > end:
                 spans[i][1] = min(limit, last + 40)
-        elif end - last >= 120:
-            spans[i][1] = min(end, max(start + 100, last + 60))
+        elif end > last:
+            # Let the release settle for 20 ms, then require a full 100 ms
+            # near the noise floor before using the shorter trailing pad.
+            offset = last // 10 + 2
+            tail = rms[offset:offset + 10]
+            quiet = len(tail) == 10 and np.max(tail) <= floor + .05 * (loud - floor)
+            if quiet or end - last >= 120:
+                pad = 40 if quiet else 60
+                # Follow a continuous softer vowel after the strong frames.
+                # Stop at a break, so a later click cannot revive the tail.
+                if not quiet:
+                    release = frames[offset:min(end // 10, last // 10 + 18)]
+                    weak = np.std(release.astype(np.float32), axis=1) > threshold
+                    for j in range(len(weak) - 5):
+                        if weak[j:j + 6].sum() < 4:
+                            break
+                        pad = max(pad, (j + 6) * 10 + 40)
+                spans[i][1] = min(end, max(start + 100, last + pad))
+
+
+def _split_internal_pause(pcm, spans):
+    """Revisit a long joined token only with one clear break between voiced runs."""
+    if len(spans) < 2:
+        return
+    frames = pcm[:len(pcm) // 160 * 160].reshape(-1, 160)
+    rms = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
+    for current, following in zip(spans, spans[1:]):
+        start, end = current
+        if end != following[0] or end - start < 400 or following[1] - end > 300:
+            continue
+        first = (start + 9) // 10
+        levels = rms[first:end // 10]
+        if len(levels) < 40 or np.max(levels) < 500:
+            continue
+        quiet = levels < 50
+        edges = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
+        gaps = [(a, b) for a, b in edges.reshape(-1, 2) if b - a >= 6]
+        if len(gaps) != 1:
+            continue
+        a, b = gaps[0]
+        if a < 12 or not 10 <= len(levels) - b <= 20 or b - a > 15:
+            continue
+        if min(np.median(levels[a-8:a]), np.median(levels[b:b+8])) < 500:
+            continue
+        boundary = int((first + (a + b) / 2) * 10)
+        if following[1] - boundary <= 450:
+            current[1] = following[0] = boundary
+
+
+def _refine_releases(pcm, spans):
+    """Shorten a fading release without moving the following syllable."""
+    if len(spans) < 5:
+        return
+    typical = int(np.median([end - start for start, end in spans]))
+    window = np.hanning(160)
+    for current, following in zip(spans, spans[1:]):
+        start, end = current
+        duration = end - start
+        gap = following[0] - end
+        if (not 0 <= gap <= 20 or not 240 <= duration <= 600
+                or duration <= max(typical, following[1] - following[0])
+                or end * 16 > len(pcm)):
+            continue
+        # Anchor complete 10 ms frames at the end, including non-grid starts.
+        frames = pcm[end*16 - (duration // 10)*160:end*16].reshape(-1, 160)
+        rms = np.sqrt(np.mean(frames.astype(np.float32) ** 2, axis=1))
+        loud = np.percentile(rms, 90)
+        if loud < 100 or (gap == 0 and rms[-3:].mean() > .30 * loud):
+            continue
+        # Ignore low-frequency voicing. Require a sustained 6 dB drop above 500 Hz.
+        spectrum = np.fft.rfft(frames * window)
+        power = (np.abs(spectrum[:, 5:]) ** 2).sum(axis=1)
+        peak = np.percentile(power, 90)
+        if peak <= 0:
+            continue
+        last = np.flatnonzero(power >= peak * .25)[-1]
+        tail = int(len(power) - last - 1) * 10
+        if tail >= 30:
+            # Keep a release frame, never trim below the local median.
+            trim = min(tail - 10, duration - typical, max(20, duration - 240), 60)
+            current[1] -= trim
 
 
 def _review_suffix(model, pcm, result):
@@ -95,6 +191,21 @@ def _review_suffix(model, pcm, result):
         result["clean_text"] = candidates[0][1]
 
 
+# Restrict the homophone to a physical sheet placed between pages.
+# Avoid changing digital actions such as adding a photo to an album.
+_PAPER_INSERT = re.compile(
+    r"(把(?:这|那|一)?(?:张|枚|片)?(?:(?:车|门|邮|机|火车|电影)?票|纸条|书签|明信片|卡片|叶子|树叶|干花))"
+    r"加((?:进|到|在)了?)[，,]?(?=(?:这本|那本|一本)?(?:书|课本|笔记本|日记本|杂志)(?:里|中|页|的两页之间))"
+)
+
+
+def _review_paper_insert(result):
+    """Keep the original time axis and only replace a single spoken character."""
+    text = result["clean_text"]
+    if sum(c.isalnum() for c in text) == len(result["timestamps_ms"]):
+        result["clean_text"] = _PAPER_INSERT.sub(r"\1夹\2", text)
+
+
 def transcribe(path):
     """Read local PCM16 WAV. Timestamps refer to spoken tokens, excluding punctuation."""
     with wave.open(str(path), "rb") as audio:
@@ -110,5 +221,9 @@ def transcribe(path):
             _review_suffix(model, pcm, result)
         except (OSError, RuntimeError, ValueError, KeyError, wave.Error):
             logging.getLogger(__name__).warning("ASR suffix review unavailable, keeping original")
+    _review_paper_insert(result)
     _refine_ends(pcm, result["timestamps_ms"])
+    _split_internal_pause(pcm, result["timestamps_ms"])
+    if re.fullmatch(r"[一-鿿]+", "".join(c for c in result["clean_text"] if c.isalnum())):
+        _refine_releases(pcm, result["timestamps_ms"])
     return result
