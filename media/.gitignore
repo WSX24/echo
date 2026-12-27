@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+.cache/
+*.egg-info/
+*.wav
+*.log

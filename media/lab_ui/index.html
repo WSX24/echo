@@ -1,0 +1,27 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>回声 · 素材实验室</title><link rel="stylesheet" href="/lab.css"><link rel="icon" href="data:,">
+<body><header><b><i>ıⅠı</i> 回声</b><span>素材实验室　/　P4</span><small>●　本机运行</small></header>
+<main>
+<div class="top"><select id="libs" aria-label="切换库"></select><button id="create">＋ 新建库</button>
+<input id="query" type="search" placeholder="跨库搜索原话、日期或库名"><button id="search">搜索</button></div>
+<div class="title"><input id="title" maxlength="20" aria-label="库名"><button id="export">导出测试报告</button></div>
+<p id="status" role="status"></p>
+<div class="columns"><section>
+<article><h2>01　选择照片 <small id="count"></small></h2>
+<div class="bar"><button id="add" class="lime">＋ 导入照片</button><button id="all">全选 / 清空</button><button id="demo">试用示例</button></div>
+<input type="file" hidden multiple id="files" accept="image/jpeg,image/png,image/webp">
+<div id="photos" class="grid"></div><p>勾选要绑定的照片。时间默认取文件修改时间，可手动校正。评分为 0 的照片不参与选图。</p></article>
+<article><h2>02　留一句话</h2>
+<div class="bar"><button id="record">● 开始录音</button><button id="audio">导入音频</button><button id="sample">示例录音</button></div>
+<input id="sound" type="file" hidden accept="audio/*"><audio id="player" controls hidden></audio>
+<details id="stamps" hidden><summary>查看时间戳</summary><div id="times"></div></details>
+<textarea id="words" placeholder="可以直接输入一句话，或等待录音转写。"></textarea>
+<div class="bar"><select id="binding" aria-label="绑定方式"><option value="manual">补录 · 质量与语义</option><option value="auto">自动 · 加入时间距离</option></select><input id="date" type="datetime-local" step="1" aria-label="录音时间"></div>
+<button class="dark wide" id="bind">绑定到所选照片</button><div id="voices"></div></article>
+</section><section><article><h2>03　图文日志 <small>本地预览</small></h2>
+<div class="bar"><button class="lime" id="generate">生成日志 ↗</button><button id="save" disabled>导出日志 JSON</button></div>
+<div id="journal"></div></article>
+<article id="results" hidden><h2>搜索结果 <small id="stats"></small></h2><div id="hits" class="grid"></div></article>
+</section></div><footer>仅保留在当前页面 · 刷新后清空素材和记录 · 导出报告包含原话和时间戳，不含照片与音频文件</footer>
+</main><script src="/lab.js"></script></body></html>

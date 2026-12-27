@@ -1,0 +1,9 @@
+[project]
+name = "echo-media"
+version = "0.1.0"
+requires-python = ">=3.10,<3.13"
+dependencies = ["numpy>=1.24,<2", "opencv-python-headless>=4.8,<4.12", "pydantic>=2.6,<3"]
+
+[project.optional-dependencies]
+asr = ["funasr>=1.2,<2", "modelscope>=1.15,<2", "torch>=2.3,<2.7", "torchaudio>=2.3,<2.7", "soundfile", "setuptools<81"]
+semantic = ["transformers==5.20.2", "torch==2.6.0"]
