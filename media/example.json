@@ -1,0 +1,24 @@
+{
+  "id": "lib1",
+  "name": "泉州三日",
+  "assets": [
+    {
+      "id": "a1",
+      "captured_at": "2026-11-02T14:32:00+08:00",
+      "quality": 0.85,
+      "fingerprint": "demo1",
+      "phash": "aa55aa55aa55aa55"
+    }
+  ],
+  "voices": [
+    {
+      "id": "v1",
+      "recorded_at": "2026-11-02T14:31:57+08:00",
+      "asset_ids": [
+        "a1"
+      ],
+      "binding_source": "auto",
+      "clean_text": "这个院子太安静了。"
+    }
+  ]
+}

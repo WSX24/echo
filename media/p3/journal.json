@@ -1,0 +1,42 @@
+{
+  "version": "1.0",
+  "library_id": "lib1",
+  "title": "泉州两日",
+  "date_range": [
+    "2026-11-02",
+    "2026-11-03"
+  ],
+  "photo_count": 3,
+  "voice_count": 2,
+  "days": [
+    {
+      "date": "2026-11-02",
+      "entries": [
+        {
+          "time": "14:32",
+          "voice_id": "v1",
+          "text": "这个院子太安静了。",
+          "layout": "full",
+          "asset_ids": [
+            "a1"
+          ]
+        }
+      ]
+    },
+    {
+      "date": "2026-11-03",
+      "entries": [
+        {
+          "time": "09:02",
+          "voice_id": "v2",
+          "text": "早上沿着巷子走到码头，回头看时，屋檐和船帆都映在了水里。",
+          "layout": "split",
+          "asset_ids": [
+            "a2",
+            "a3"
+          ]
+        }
+      ]
+    }
+  ]
+}
