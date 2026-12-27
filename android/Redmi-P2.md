@@ -78,3 +78,25 @@ Redmi K70 Ultra，Android 16，独立 QA 包。10 项 JVM 测试和 7 项 Androi
 - 两分钟连续自动录音专项通过。38 张照片全部绑定同一条自动录音，3 张分配缩略图，最后一次快门后 5.004 秒停止。WAV 共 3,967,084 字节，PCM 和播放器时长均为 123,970 ms，静音播放并定位到 122,462 ms。手机素材已随临时测试库清理。另用 122 秒合成静音经客户端上传 68 个 WAV 分片，P3 重组后时长 122,000 ms，同照片的两个本地 ID 合并为一个绑定。
 
 范围限制：非公网联调，Worker 关闭。真实录音未上传，不据此判定真实 ASR、渲染和扬声器听感。首帧延迟、跨品牌和完整产品验收仍未通过。
+
+## 2026-12-27 停录原因与三轮真机压力测试
+
+Redmi K70 Ultra，Android 16，独立 QA 包，稳定版采集路径。每轮执行 tenShotsAndReopen、noShotDiscardAndStopLock 和 shortManualDiscardAndBackground，3 轮共 9 次，全部通过。每轮还验证了无照片返回、过短补录丢弃和上一轮自动停录后重开。
+
+| 轮次 | 末次快门至自动停录请求 | 手动停止后重拍 | 切后台 |
+| --- | --- | --- | --- |
+| 1 | 5001 ms | stop_button，下一次快门 live=false | on_pause |
+| 2 | 5003 ms | stop_button，下一次快门 live=false | on_pause |
+| 3 | 5002 ms | stop_button，下一次快门 live=false | on_pause |
+
+旧版约 2.26 秒停录前有一次触屏，录音保存且同次相机内下一次快门未重开。旧版只有用户停止路径会锁住本次重开，故现象与触发停止按钮一致。但旧日志缺少命中的控件、请求来源和录音会话编号，不能证明当时发生误触。本轮未出现提前停录或读异常。现在可以按会话追踪真实触发源，并阻止上一段录音的定时器停止新会话。
+
+## 2026-12-27 P2、P3、P4 真实 Worker 本机联调
+
+- 基线 dev 3b6d046，手机经 USB 反向端口访问临时 HTTPS 服务。测试专用 APK 使用 P2 实际上传代码，上传生成的测试图和 9.510 秒 16 kHz 单声道合成普通话 WAV。未传输手机实拍数据。电脑脚本调用 P3 搜索、生成及分享接口。
+- FunASR 1.4.30、PyTorch 2.6.0 CPU，使用本地校验后的 paraformer-zh、fsmn-vad 和 ct-punc 权重。实际识别文本为“今天来到泉州老街的院子里，很安静，我拍了几张照片，想记住这个美好的下午。”查询“安静”返回绑定素材。
+- 第一次未安装 Chinese-CLIP，确认基础模式能生成图片。第二次加载 P4 固定版本并通过权重校验，Worker 日志为 semantic_used=True、fallback_reason=None。只有一个去重后的候选素材，本项验证的是语义路径接通，不能评价多图排序准确率。
+- Chromium 生成 2160 × 2566 PNG，校验图像和高度字段。未登录请求只读分享页和配图均返回 200，页面中含“安静”。服务退出后临时链接失效。
+- Android JVM 14 项通过，Lint 0 错误、7 警告。server.test_app 与 media.test_handoff 共 31 项启用真实 ASR 和语义检查后通过，无跳过。media.test_asr、media.test_evaluate、media.test_media 和 media.test_ranking 另有 62 项通过。
+
+尚未验证公网部署、真实出行素材、另外两个品牌及正式页面。早停原始事件仍无法追溯到具体控件，首批可用 PCM 小于 120 ms 仍未达标。

@@ -72,3 +72,23 @@ adb shell am instrument -w -e class echo.CaptureDeviceTest#thumbnailsAfterPermis
 ```powershell
 adb shell am instrument -w -e longCapture yes -e class echo.CaptureDeviceTest#twoMinuteRecording com.wsx24.echo.qa.test/androidx.test.runner.AndroidJUnitRunner
 ```
+
+### 真实 Worker 的 USB 联调
+
+在仓库根目录，使用包含 P3 依赖、cryptography、P4 ASR 依赖和 Playwright Chromium 的隔离环境。先下载并预热 P4 的 paraformer-zh、fsmn-vad、ct-punc 模型。若要验证语义路径，按 media/README.md 准备指定版本的 Chinese-CLIP。安装独立 QA 包及测试包，确保 adb 可用。
+
+```powershell
+$env:ECHO_FONT = "C:/Windows/Fonts/NotoSansSC-Regular.ttf"
+python -m android.test_p3_usb --speech ./fixture.wav --query 安静 --output ./sample.png
+```
+
+仅使用为测试生成的 16 kHz 单声道 PCM16 WAV，长度须超过 1.8 秒，并确保包含预期搜索词。测试期间，音频由临时回环服务提供给 QA 包。手机用实际 Upload 代码发送分片和测试图案，电脑端脚本查询转写、搜索、发起生成、校验长图尺寸并以未登录身份读取分享页和配图。服务关闭后临时分享链接失效。此测试不覆盖正式页面、公网或真实拍摄素材。
+
+### 停录诊断
+
+在专用测试设备运行 adb logcat -s EchoCapture:D。用 session 关联录音启动、快门、停录请求及释放。elapsedMs 为该次启动以来的单调时钟毫秒数。日志不记录语音、照片内容或服务令牌。
+
+- timeout 是最后一次快门后的定时器。expired 表示定时器尚未执行时，新快门已经越过 5 秒边界。
+- stop_button 是相机的「说完了」，manual_button 是结束补录，manual_limit 和 manual_sample_limit 分别是计时上限与样本上限。
+- on_pause、back、back_button、detail_back、shortcut、open_camera 和 camera_error 区分失去前台、返回、入口切换和相机故障。
+- start_error 表示开麦失败。read_error 记录非正读取结果；reason=error 同时给出阶段与异常类别。补录不足 1 秒也会被拒绝，不能仅凭 failed=true 判断麦克风故障。

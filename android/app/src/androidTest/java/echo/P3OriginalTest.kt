@@ -27,6 +27,7 @@ class P3OriginalTest {
         val root = File(ctx.cacheDir,uuid()).apply { check(mkdir()) }
         val base = "https://127.0.0.1:18787/api/v1"
         val owner = "local-owner-".repeat(4)
+        val speech = args.getString("worker") == "yes"
         val other = "local-other-".repeat(4)
         try {
             HttpsURLConnection.setDefaultSSLSocketFactory(HandshakeCertificates.Builder()
@@ -34,6 +35,15 @@ class P3OriginalTest {
             val jpg = File(root,"source.jpg")
             val image = Bitmap.createBitmap(600,800,Bitmap.Config.ARGB_8888)
             image.eraseColor(0xff226699.toInt())
+            if (speech) {
+                // An artificial high-contrast pattern gives P4 measurable detail.
+                val canvas = android.graphics.Canvas(image)
+                val paint = android.graphics.Paint()
+                for (x in 0 until 600 step 40) for (y in 0 until 800 step 40) {
+                    paint.color = if ((x + y) % 80 == 0) 0xffebb674.toInt() else 0xff15534d.toInt()
+                    canvas.drawCircle(x+20f,y+20f,17f,paint)
+                }
+            }
             jpg.outputStream().use { check(image.compress(Bitmap.CompressFormat.JPEG,90,it)) }
             image.recycle()
             fun library() = File(root,uuid()).apply { check(mkdir()); File(this,"name").writeText("联调") }
@@ -49,8 +59,28 @@ class P3OriginalTest {
             val dir = library()
             val id = add(dir)
             val alias = add(dir)
-            // Long-upload coverage uses synthetic silence, never microphone output.
+            // Only test fixtures are uploaded, never the microphone or camera roll.
             val recording = uuid()
+            if (speech) {
+                val wav = File(dir,"$recording.wav")
+                val conn = URL("https://127.0.0.1:18787/fixture.wav").openConnection() as HttpsURLConnection
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 5000
+                conn.readTimeout = 10000
+                try {
+                    conn.inputStream.use { input -> wav.outputStream().use { input.copyTo(it) } }
+                } finally { conn.disconnect() }
+                File(dir,"$recording.voice").persist(JSONObject()
+                    .put("photos",org.json.JSONArray(listOf(id,alias)))
+                    .put("binding_source","auto").put("recorded_at",now()).toString())
+                val uploader = Upload(base,owner) {}
+                uploader.sync(dir,emptySet())
+                check(File(dir,"$recording.index").readText().toInt() > 1)
+                val chosen = uploader.missingOriginals(dir).single().nameWithoutExtension
+                uploader.sync(dir,setOf(chosen))
+                assertTrue(uploader.missingOriginals(dir).isEmpty())
+                return
+            }
             val pcmSize = 122 * 32000
             File(dir,"$recording.wav").outputStream().use { stream ->
                 stream.write(header(pcmSize))

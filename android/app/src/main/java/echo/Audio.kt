@@ -21,13 +21,23 @@ class Mic(private val dir: File, private val target: String?, private val entere
             AudioFormat.ENCODING_PCM_16BIT)))
     @Volatile private var binding: List<String>? = null
 
-    fun stop(ids: List<String>) { binding = ids }
+    val session = recorder.audioSessionId
+    private fun trace(event: String) {
+        val elapsed = (android.os.SystemClock.elapsedRealtimeNanos() - entered) / 1_000_000
+        android.util.Log.d("EchoCapture", "session=$session elapsedMs=$elapsed $event")
+    }
+
+    fun stop(ids: List<String>, reason: String) {
+        trace("request reason=$reason count=${ids.size}")
+        binding = ids
+    }
 
     fun start() {
         try {
             recorder.startRecording()
             check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
         } catch (e: Exception) {
+            trace("stop reason=start_error type=${e.javaClass.simpleName}")
             recorder.release()
             throw e
         }
@@ -35,33 +45,44 @@ class Mic(private val dir: File, private val target: String?, private val entere
         thread(name = "EchoPCM") {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             val first = ByteArray(320)
-            val count = try { recorder.read(first,0,first.size) } catch (_: Exception) { -1 }
+            val count = try { recorder.read(first,0,first.size) } catch (e: Exception) {
+                trace("first_read_exception type=${e.javaClass.simpleName}")
+                -1
+            }
             val received = android.os.SystemClock.elapsedRealtimeNanos()
             val captured = OffsetDateTime.now()
             val id = uuid()
             val started = captured.minusNanos(received - opened)
                 .format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME)
             if (count > 0) android.util.Log.d("EchoCapture",
-                "manual=$manual openUs=${(opened-entered)/1000} firstPcmUs=${(received-entered)/1000}")
+                "session=$session manual=$manual openUs=${(opened-entered)/1000} firstPcmUs=${(received-entered)/1000}")
             val temp = File(dir,"$id.part")
+            var stage = "first_read"
             var saved = false
             var error: String? = null
             try {
+                if (count <= 0) trace("read_error stage=first_read code=$count")
                 check(count > 0)
+                stage = "file_open"
                 var bytes = count
                 RandomAccessFile(temp,"rw").use { out ->
                     out.seek(44)
                     out.write(first,0,count)
                     val buffer = ByteArray(1280)
                     while (binding == null && (!manual || bytes < 1920000)) {
+                        stage = "pcm_read"
                         val n = recorder.read(buffer,0,if (manual) minOf(buffer.size,1920000-bytes) else buffer.size)
+                        if (n <= 0) trace("read_error stage=pcm_read code=$n")
                         check(n > 0)
+                        stage = "file_write"
                         out.write(buffer,0,n)
                         bytes += n
                     }
                     out.seek(0)
                     out.write(header(bytes))
                 }
+                stage = "finalize"
+                if (binding == null && manual) trace("stop reason=manual_sample_limit")
                 val ids = binding ?: listOfNotNull(target)
                 if (manual && bytes < 32000) error = "补录至少 1 秒"
                 else {
@@ -73,11 +94,13 @@ class Mic(private val dir: File, private val target: String?, private val entere
                         saved = true
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                trace("stop reason=error stage=$stage type=${e.javaClass.simpleName}")
                 error = "录音中断，请检查麦克风或存储空间"
             } finally {
                 recorder.release()
                 temp.delete()
+                trace("released saved=$saved failed=${error != null}")
                 done(error, saved)
             }
         }

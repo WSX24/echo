@@ -127,9 +127,9 @@ class Main : ComponentActivity() {
                     BackHandler(camera || settings || library != null) {
                         if (camera && pending > 0) return@BackHandler
                         when {
-                            camera -> leave()
+                            camera -> leave("back")
                             settings -> settings = false
-                            else -> { finishAudio(); stopPlayer(); library = null }
+                            else -> { finishAudio(reason = "detail_back"); stopPlayer(); library = null }
                         }
                     }
                 }
@@ -158,7 +158,7 @@ class Main : ComponentActivity() {
             if (camera && library?.name == id) {
                 return@launch
             }
-            leave()
+            leave("shortcut")
             settings = false
             library = File(root,id)
             openCamera()
@@ -191,7 +191,7 @@ class Main : ComponentActivity() {
 
     private fun openCamera() {
         stopPlayer()
-        finishAudio()
+        finishAudio(reason = "open_camera")
         lifecycleScope.launch {
             val auto = store.data.first()[automatic]
             if (auto == null) { guide = true; return@launch }
@@ -243,17 +243,16 @@ class Main : ComponentActivity() {
         }
     }
 
-    private fun finishAudio(user: Boolean = false, reason: String = "exit") {
-        if (mic != null) android.util.Log.d("EchoCapture", "stop reason=$reason user=$user count=${round.photos.size}")
+    private fun finishAudio(user: Boolean = false, reason: String) {
         timeout?.cancel()
         val ids = manual?.let { listOf(it) } ?: round.stop(user)
-        mic?.stop(ids)
+        mic?.stop(ids,reason)
         mic = null
         manual = null
     }
 
-    private fun leave() {
-        finishAudio()
+    private fun leave(reason: String) {
+        finishAudio(reason = reason)
         stopPlayer()
         camera = false
         capture = null
@@ -263,7 +262,7 @@ class Main : ComponentActivity() {
 
     override fun onPause() {
         // Do not keep recording while the system animates the app into the background.
-        if (camera || mic != null || player != null) leave()
+        if (camera || mic != null || player != null) leave("on_pause")
         super.onPause()
     }
 
@@ -274,15 +273,18 @@ class Main : ComponentActivity() {
         val t = SystemClock.elapsedRealtime()
         if (round.due(t)) finishAudio(reason = "expired")
         if (round.shutter(id,t)) begin(null)
-        android.util.Log.d("EchoCapture", "shutter live=${round.live} count=${round.photos.size}")
+        android.util.Log.d("EchoCapture", "shutter session=${mic?.session} live=${round.live} count=${round.photos.size}")
         val meta = JSONObject().put("kind","photo").put("client_asset_id",id)
             .put("captured_at",now()).put("burst_id",burst.add(id,t))
             .put("thumbnail",thumbnails.take(t))
         if (round.live) {
             timeout?.cancel()
+            val active = mic
             timeout = lifecycleScope.launch {
                 delay(5000)
-                if (round.due(SystemClock.elapsedRealtime())) finishAudio(reason = "timeout")
+                if (active != null && mic === active && round.due(SystemClock.elapsedRealtime())) {
+                    finishAudio(reason = "timeout")
+                }
             }
         }
         val jpeg = File(dir,"$id.jpg")
@@ -318,7 +320,7 @@ class Main : ComponentActivity() {
 
     @Composable private fun ColumnScope.CameraScreen() {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Button({ leave() },enabled = pending == 0) { Text("返回") }
+            Button({ leave("back_button") },enabled = pending == 0) { Text("返回") }
             if (mic != null) Button({ finishAudio(true, "stop_button") }) { Text("录音中 · 说完了") }
             else Text("未录音")
         }
@@ -336,7 +338,7 @@ class Main : ComponentActivity() {
                                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY).build()
                             source.bindToLifecycle(this@Main,CameraSelector.DEFAULT_BACK_CAMERA,preview,device)
                             capture = device
-                        }.onFailure { toast("无法启动相机"); leave() }
+                        }.onFailure { toast("无法启动相机"); leave("camera_error") }
                     },ContextCompat.getMainExecutor(ctx))
                 }
             }
@@ -471,7 +473,7 @@ class Main : ComponentActivity() {
             Switch(active == dir.name,{ toggle(dir,it) })
         }
         if (groups.isEmpty()) Button({ openCamera() }) { Text("去拍摄") }
-        if (mic != null) Button({ finishAudio() }) { Text("结束补录") }
+        if (mic != null) Button({ finishAudio(reason = "manual_button") }) { Text("结束补录") }
         Row {
             Button({ upload(dir,false) },enabled = !uploading && pending == 0 && writing == 0) { Text("同步 / 重试") }
             if (uploading) TextButton({ uploadJob?.cancel() }) { Text("取消") }
