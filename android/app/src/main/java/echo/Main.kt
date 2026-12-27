@@ -72,6 +72,7 @@ class Main : ComponentActivity() {
         queue.remove(dir)
         if (dir.exists()) upload(dir,false) else drain()
     }
+    private var thumbnails = ThumbnailQuota()
     private var capture by mutableStateOf<ImageCapture?>(null)
     private var provider: ProcessCameraProvider? = null
     private var burst = Burst()
@@ -200,6 +201,7 @@ class Main : ComponentActivity() {
                     val enabled = auto && granted(RECORD_AUDIO)
                     if (auto && !enabled) toast("未开启麦克风，仅拍照")
                     burst = Burst()
+                    thumbnails = ThumbnailQuota()
                     round = Round(enabled)
                     val entered = SystemClock.elapsedRealtimeNanos()
                     camera = true
@@ -274,8 +276,8 @@ class Main : ComponentActivity() {
         if (round.shutter(id,t)) begin(null)
         android.util.Log.d("EchoCapture", "shutter live=${round.live} count=${round.photos.size}")
         val meta = JSONObject().put("kind","photo").put("client_asset_id",id)
-            .put("source_fingerprint",id).put("captured_at",now()).put("burst_id",burst.add(id,t))
-            .put("thumbnail",!round.live || round.photos.size <= 3)
+            .put("captured_at",now()).put("burst_id",burst.add(id,t))
+            .put("thumbnail",thumbnails.take(t))
         if (round.live) {
             timeout?.cancel()
             timeout = lifecycleScope.launch {
@@ -288,11 +290,22 @@ class Main : ComponentActivity() {
         device.takePicture(ImageCapture.OutputFileOptions.Builder(jpeg).build(),
             ContextCompat.getMainExecutor(this),object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                    pending--
-                    runCatching { File(dir,"$id.photo").persist(meta.put("size_bytes",jpeg.length()).toString()) }
-                        .onFailure { toast("照片登记失败") }
-                    version++
-                    enqueue(dir)
+                    lifecycleScope.launch {
+                        try {
+                            withContext(Dispatchers.IO + NonCancellable) {
+                                meta.put("source_fingerprint",jpeg.sourceFingerprint())
+                                    .put("size_bytes",jpeg.length())
+                                File(dir,"$id.photo").persist(meta.toString())
+                            }
+                            version++
+                            enqueue(dir)
+                        } catch (e: java.io.IOException) {
+                            toast("照片登记失败")
+                        } finally {
+                            pending--
+                            drain()
+                        }
+                    }
                 }
                 override fun onError(error: ImageCaptureException) {
                     pending--
@@ -347,20 +360,29 @@ class Main : ComponentActivity() {
         }.onFailure { stopPlayer(); toast("无法播放") }
     }
 
-    private fun upload(dir: File, originals: Boolean, allowed: Set<String> = emptySet()) {
+    private fun upload(dir: File, originals: Boolean, allowed: Set<String> = emptySet(),
+                       preview: ((List<File>) -> Unit)? = null) {
         if (uploading) return
-        queue.remove(dir)
+        if (preview == null) queue.remove(dir)
         uploading = true
         status = "正在同步"
         val client = Upload(base,token) { s -> runOnUiThread { status = s } }
         uploadJob = lifecycleScope.launch {
             try {
-                runInterruptible(Dispatchers.IO) { client.sync(dir,if (originals) allowed else emptySet()) }
-                if (dir !in queue) File(dir,"pending").delete()
+                if (preview != null) {
+                    val missing = runInterruptible(Dispatchers.IO) { client.missingOriginals(dir) }
+                    status = if (missing.isEmpty()) "原片已全部就绪" else ""
+                    if (library == dir && !camera && missing.isNotEmpty()) preview(missing)
+                } else {
+                    runInterruptible(Dispatchers.IO) { client.sync(dir,if (originals) allowed else emptySet()) }
+                    if (dir !in queue) File(dir,"pending").delete()
+                }
             }
             catch (_: CancellationException) {
-                queue.remove(dir)
-                File(dir,"pending").delete()
+                if (preview == null) {
+                    queue.remove(dir)
+                    File(dir,"pending").delete()
+                }
                 status = "已取消"
             }
             catch (_: java.net.SocketTimeoutException) {
@@ -439,7 +461,7 @@ class Main : ComponentActivity() {
             val ids = f.json().getJSONArray("photos")
             (0 until ids.length()).map { ids.getString(it) to File(dir,f.nameWithoutExtension+".wav") }
         }.groupBy({ it.first },{ it.second }) }
-        var confirm by remember { mutableStateOf(false) }
+        var confirm by remember(dir) { mutableStateOf<List<File>?>(null) }
         Row {
             Text(File(dir,"name").readText(),Modifier.weight(1f))
             Button({ openCamera() }) { Text("相机") }
@@ -453,16 +475,15 @@ class Main : ComponentActivity() {
         Row {
             Button({ upload(dir,false) },enabled = !uploading && pending == 0 && writing == 0) { Text("同步 / 重试") }
             if (uploading) TextButton({ uploadJob?.cancel() }) { Text("取消") }
-            else TextButton({ confirm = true },enabled = groups.isNotEmpty() && pending == 0 && writing == 0) { Text("上传原片") }
+            else TextButton({ upload(dir,true,preview = { confirm = it }) },enabled = groups.isNotEmpty() && pending == 0 && writing == 0) { Text("上传原片") }
         }
         Text(status)
-        if (confirm) {
-            val missing = remember(dir) { dir.entries("photo").filterNot { File(dir,it.nameWithoutExtension+".ready").exists() } }
+        confirm?.let { missing ->
             val bytes = missing.sumOf { it.json().getLong("size_bytes") }
-            AlertDialog(onDismissRequest = { confirm = false },
+            AlertDialog(onDismissRequest = { confirm = null },
                 title = { Text("确认上传 ${missing.size} 张原片（${bytes/1024} KB）？") },
-                confirmButton = { Button({ confirm = false; upload(dir,true,missing.map { it.nameWithoutExtension }.toSet()) }) { Text("上传") } },
-                dismissButton = { TextButton({ confirm = false }) { Text("取消") } })
+                confirmButton = { Button({ confirm = null; upload(dir,true,missing.map { it.nameWithoutExtension }.toSet()) },enabled = !uploading) { Text("上传") } },
+                dismissButton = { TextButton({ confirm = null }) { Text("取消") } })
         }
         LazyColumn {
             items(groups.values.toList().asReversed(),key = { it.first().name }) { group ->
@@ -470,12 +491,17 @@ class Main : ComponentActivity() {
                 if (group.size > 1) TextButton({ expanded = !expanded }) { Text("连拍 ×${group.size} · " + if (expanded) "收起" else "展开") }
                 for (photo in if (expanded) group else group.take(1)) {
                     val id = photo.nameWithoutExtension
-                    val image by produceState<android.graphics.Bitmap?>(null,id) {
+                    val image by produceState<Result<android.graphics.Bitmap>?>(null,id) {
                         value = withContext(Dispatchers.IO) {
-                            decodePhoto(File(dir,"$id.jpg"),8)
+                            try {
+                                Result.success(decodePhoto(File(dir,"$id.jpg"),8))
+                            } catch (e: java.io.IOException) {
+                                Result.failure(e)
+                            }
                         }
                     }
-                    image?.let { Image(it.asImageBitmap(),"照片",Modifier.height(160.dp)) }
+                    if (image?.isFailure == true) Text("照片已丢失或损坏")
+                    image?.getOrNull()?.let { Image(it.asImageBitmap(),"照片",Modifier.height(160.dp)) }
                     voices[id]?.forEach { file ->
                         TextButton({ play(file) },enabled = mic == null) { Text(if (player == null) "播放原声" else "停止播放") }
                     }

@@ -67,7 +67,9 @@ class CaptureDeviceTest {
     private fun shoot(dir: File) {
         val n = dir.entries("photo").size
         ui.waitUntil(10000) {
-            ui.onAllNodes(hasText("拍照 · 0") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+            val resumed = activity.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED
+            resumed && ui.onAllNodes(hasText("拍照 · 0") and isEnabled())
+                .fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
         }
         // Allow camera exposure to settle before the first capture.
         Thread.sleep(700)
@@ -188,6 +190,109 @@ class CaptureDeviceTest {
         }
         assertTrue(a.entries("part").isEmpty())
         assertEquals(1,a.entries("wav").size)
+    }
+
+    private fun verifyThumbnails(manualStop: Boolean, denied: Boolean = false) {
+        if (!manualStop && !denied) runBlocking { ctx.store.edit { it[automatic] = false } }
+        tap("${prefix}0")
+        tap("相机")
+        shoot(a)
+        if (manualStop) tap("录音中 · 说完了")
+        ui.onNodeWithText("未录音").assertExists()
+        repeat(5) {
+            ui.onNodeWithText("拍照 · ",substring=true).performClick()
+            Thread.sleep(350)
+        }
+        ui.waitUntil(10000) { a.entries("photo").size == 6 }
+        tap("返回")
+        val photos = a.entries("photo").map { it.json() }.sortedBy { it.getString("captured_at") }
+        assertEquals(List(6) { it < 3 },photos.map { it.getBoolean("thumbnail") })
+        for (photo in photos) {
+            val id = photo.getString("client_asset_id")
+            assertEquals(File(a,"$id.jpg").sourceFingerprint(),photo.getString("source_fingerprint"))
+        }
+    }
+
+    @Test fun thumbnailsWhenMuted() = verifyThumbnails(false)
+    @Test fun thumbnailsAfterManualStop() = verifyThumbnails(true)
+
+    @Test fun thumbnailsAfterPermissionDenied() {
+        Assume.assumeTrue(ctx.checkSelfPermission(RECORD_AUDIO) == PackageManager.PERMISSION_DENIED)
+        verifyThumbnails(manualStop = false, denied = true)
+    }
+
+    @Test fun cancelOriginalDoesNotCreateConsent() {
+        val id = uuid()
+        val jpeg = File(a,"$id.jpg")
+        val image = android.graphics.Bitmap.createBitmap(128,128,android.graphics.Bitmap.Config.ARGB_8888)
+        jpeg.outputStream().use { check(image.compress(android.graphics.Bitmap.CompressFormat.JPEG,90,it)) }
+        image.recycle()
+        File(a,"$id.photo").persist(org.json.JSONObject().put("size_bytes",jpeg.length())
+            .put("burst_id",id).put("source_fingerprint",jpeg.sourceFingerprint()).toString())
+        tap("${prefix}0")
+        tap("上传原片")
+        ui.waitUntil(3000) {
+            ui.onAllNodesWithText("确认上传 1 张原片",substring=true).fetchSemanticsNodes().isNotEmpty()
+        }
+        tap("取消")
+        assertFalse(File(a,"$id.confirm").exists())
+        assertFalse(File(a,"remote").exists())
+    }
+
+    @Test fun missingJpegDoesNotCrashDetail() {
+        File(a,"missing.photo").persist("""{"burst_id":"test","size_bytes":1}""")
+        tap("${prefix}0")
+        ui.waitUntil(4000) {
+            ui.onAllNodesWithText("照片已丢失或损坏").fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.onNodeWithText("相机").assertExists()
+    }
+
+    @Test fun twoMinuteRecording() {
+        Assume.assumeTrue(InstrumentationRegistry.getArguments().getString("longCapture") == "yes")
+        inst.runOnMainSync {
+            activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        tap("${prefix}0")
+        tap("相机")
+        val start = SystemClock.elapsedRealtime()
+        var shots = 0
+        do {
+            val before = SystemClock.elapsedRealtime()
+            shoot(a)
+            shots++
+            ui.onNodeWithText("录音中 · 说完了").assertExists()
+            assertTrue(a.entries("voice").isEmpty())
+            Thread.sleep((3200 - (SystemClock.elapsedRealtime()-before)).coerceAtLeast(0))
+        } while (SystemClock.elapsedRealtime()-start < 121000)
+        ui.waitUntil(9000) { a.entries("voice").isNotEmpty() }
+        tap("返回")
+        val voice = a.entries("voice").single().json()
+        assertEquals("auto",voice.getString("binding_source"))
+        val ids = voice.getJSONArray("photos")
+        assertEquals(shots,ids.length())
+        assertEquals(a.entries("jpg").map { it.nameWithoutExtension }.toSet(),
+            (0 until ids.length()).map { ids.getString(it) }.toSet())
+        assertEquals(3,a.entries("photo").count { it.json().getBoolean("thumbnail") })
+        val file = a.entries("wav").single()
+        val duration = (file.length()-44)/32
+        assertTrue(duration >= 120000)
+        val player = android.media.MediaPlayer()
+        try {
+            player.setDataSource(file.path)
+            player.setVolume(0f,0f)
+            player.prepare()
+            assertTrue(kotlin.math.abs(player.duration-duration) < 100)
+            player.start()
+            Thread.sleep(800)
+            assertTrue(player.currentPosition > 0)
+            player.seekTo(player.duration-2000)
+            Thread.sleep(900)
+            assertTrue(player.currentPosition >= duration-3000)
+            android.util.Log.i("EchoQA","longCapture shots=$shots bytes=${file.length()} pcmMs=$duration playerMs=${player.duration} position=${player.currentPosition}")
+        } finally {
+            player.release()
+        }
     }
 
     @Test fun tenShotsAndReopen() {

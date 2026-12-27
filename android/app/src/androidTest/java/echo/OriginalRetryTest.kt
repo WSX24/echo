@@ -102,4 +102,61 @@ class OriginalRetryTest {
         upload.sync(dir,emptySet())
         assertEquals(4,server.requestCount)
     }
+
+    @Test fun refreshAllPagesAndReconfirmAfterCleanup() = withServer { dir,server,base ->
+        val upload = Upload(base,"test") {}
+        File(dir,"remote").writeText("lib1")
+        val photo = File(dir,"p.photo").apply { writeText("{}") }
+        File(dir,"p.asset").writeText("a1")
+        File(dir,"p.jpg").writeText("transport fixture")
+        fun success() = MockResponse().setBody("""{"original_ready":true}""")
+        fun detail(ready: Boolean) = MockResponse().setBody(
+            """{"assets":[{"id":"a1","original_ready":$ready}],"next_cursor":null}""")
+        server.enqueue(success())
+        upload.sync(dir,setOf("p"))
+        val first = server.takeRequest(2,SECONDS)!!
+        val key = first.getHeader("Idempotency-Key")
+        server.enqueue(detail(true))
+        assertTrue(upload.missingOriginals(dir).isEmpty())
+        server.takeRequest(2,SECONDS)
+        server.enqueue(MockResponse().setBody("""{"assets":[],"next_cursor":"next/page"}"""))
+        server.enqueue(detail(false))
+        assertEquals(listOf(photo),upload.missingOriginals(dir))
+        assertEquals("GET",server.takeRequest(2,SECONDS)!!.method)
+        assertTrue(server.takeRequest(2,SECONDS)!!.path!!.contains("cursor=next%2Fpage"))
+        assertFalse(File(dir,"p.confirm").exists())
+        upload.sync(dir,emptySet())
+        assertEquals(4,server.requestCount)
+        server.enqueue(success())
+        upload.sync(dir,setOf("p"))
+        val again = server.takeRequest(2,SECONDS)!!
+        assertNotEquals(key,again.getHeader("Idempotency-Key"))
+        assertEquals("a1",File(dir,"p.ready").readText())
+    }
+
+    @Test fun missingOriginalsOnRetryDoesNotResendWithoutConsent() = withServer { dir,server,base ->
+        val upload = Upload(base,"test") {}
+        File(dir,"remote").writeText("lib1")
+        File(dir,"p.photo").writeText("{}")
+        File(dir,"p.asset").writeText("a1")
+        File(dir,"p.jpg").writeText("data")
+        File(dir,"p.confirm").writeText("2026-12-01T12:00:00+08:00")
+        server.enqueue(MockResponse().setResponseCode(409).setBody(
+            """{"error":{"code":"MISSING_ORIGINALS","details":{"asset_ids":["a1"]}}}"""))
+        try {
+            upload.sync(dir,setOf("p"))
+            fail("Expected a new confirmation")
+        } catch(e: UploadFailure) {
+            assertEquals("MISSING_ORIGINALS",e.code)
+        }
+        val stale = server.takeRequest(2,SECONDS)!!
+        assertFalse(File(dir,"p.confirm").exists())
+        upload.sync(dir,emptySet())
+        assertEquals(1,server.requestCount)
+        server.enqueue(MockResponse().setBody("""{"original_ready":true}"""))
+        upload.sync(dir,setOf("p"))
+        val fresh = server.takeRequest(2,SECONDS)!!
+        assertNotEquals(stale.getHeader("Idempotency-Key"),fresh.getHeader("Idempotency-Key"))
+        assertFalse(fresh.body.readUtf8().contains("2026-12-01"))
+    }
 }

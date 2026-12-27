@@ -15,20 +15,43 @@ fun File.persist(text: String) {
     check(tmp.renameTo(this))
 }
 
+class UploadFailure(val http: Int, val code: String) : IOException(
+    if (code == "MISSING_ORIGINALS") "云端原片已清理，请重新点「上传原片」确认"
+    else "HTTP $http · $code"
+)
+
 class Upload(private val base: String, private val token: String,
              private val originalTimeoutMs: Int = 120_000,
              private val status: (String)->Unit) {
-    private fun post(path: String, key: String, meta: JSONObject, file: File? = null): JSONObject {
+    private fun connect(path: String): HttpURLConnection {
         require(base.startsWith("https://")) { "请设置 HTTPS 服务地址" }
-        val url = URL(base.trimEnd('/') + path)
-        val conn = url.openConnection() as HttpURLConnection
+        return (URL(base.trimEnd('/') + path).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 10_000
+            readTimeout = 45_000
+            setRequestProperty("Authorization","Bearer $token")
+        }
+    }
+
+    private fun response(conn: HttpURLConnection): JSONObject {
+        val http = conn.responseCode
+        if (http !in 200..299) {
+            val code = runCatching {
+                conn.errorStream?.bufferedReader()?.use {
+                    JSONObject(it.readText()).getJSONObject("error").getString("code")
+                }
+            }.getOrNull()
+            throw UploadFailure(http, code ?: "请求失败")
+        }
+        return conn.inputStream.bufferedReader().use { JSONObject(it.readText()) }
+    }
+
+    private fun post(path: String, key: String, meta: JSONObject, file: File? = null): JSONObject {
+        val conn = connect(path)
         try {
-            conn.instanceFollowRedirects = false
-            conn.connectTimeout = 10000
-            conn.readTimeout = if (meta.optString("kind") == "original") originalTimeoutMs else 45_000
+            if (meta.optString("kind") == "original") conn.readTimeout = originalTimeoutMs
             conn.requestMethod = "POST"
             conn.doOutput = true
-            conn.setRequestProperty("Authorization","Bearer $token")
             val uuid = UUID.nameUUIDFromBytes(key.toByteArray())
             conn.setRequestProperty("Idempotency-Key",uuid.toString())
             val boundary = "Echo$uuid"
@@ -61,9 +84,79 @@ class Upload(private val base: String, private val token: String,
                 }
                 out.write(tail)
             }
-            check(conn.responseCode in 200..299) { "HTTP ${conn.responseCode} · ${meta.optString("kind","建库")}" }
-            return conn.inputStream.bufferedReader().use { JSONObject(it.readText()) }
+            return response(conn)
         } finally { conn.disconnect() }
+    }
+
+    // Read every page before touching local state. A failed refresh must not imply consent.
+    fun missingOriginals(dir: File): List<File> {
+        val remote = File(dir,"remote")
+        val states = mutableMapOf<String,Boolean>()
+        if (remote.exists()) {
+            val path = "/libraries/${Uri.encode(remote.readText())}?limit=100"
+            val seen = mutableSetOf<String>()
+            var cursor = ""
+            do {
+                check(seen.add(cursor)) { "库详情游标重复，请重试" }
+                val conn = connect(path + if (cursor.isEmpty()) "" else "&cursor=${Uri.encode(cursor)}")
+                val page = try { response(conn) } finally { conn.disconnect() }
+                val assets = page.getJSONArray("assets")
+                for (i in 0 until assets.length()) {
+                    val item = assets.getJSONObject(i)
+                    states[item.getString("id")] = item.getBoolean("original_ready")
+                }
+                cursor = if (page.isNull("next_cursor")) "" else page.getString("next_cursor")
+            } while (cursor.isNotEmpty())
+        }
+        val missing = linkedMapOf<String,File>()
+        for (photo in dir.entries("photo")) {
+            val id = photo.nameWithoutExtension
+            val asset = File(dir,"$id.asset").takeIf { it.exists() }?.readText()
+            val ready = File(dir,"$id.ready")
+            if (asset == null) {
+                missing.putIfAbsent("local:" + photo.json().optString("source_fingerprint",id),photo)
+            } else if (states[asset] ?: error("服务端详情缺少本地素材，请重新同步")) {
+                if (!ready.exists() || ready.readText() != asset) ready.persist(asset)
+            } else {
+                // A previously successful upload has expired. A timeout without a
+                // receipt, in contrast, must keep the same confirmation for retry.
+                if (ready.exists()) invalidate(dir,id)
+                missing.putIfAbsent("remote:$asset",photo)
+            }
+        }
+        return missing.values.toList()
+    }
+
+    private fun invalidate(dir: File, id: String) {
+        for (suffix in listOf("confirm","ready")) {
+            val file = File(dir,"$id.$suffix")
+            if (file.exists() && !file.delete()) throw IOException("无法重置本地原片状态")
+        }
+    }
+
+    private fun sendOriginal(path: String, dir: File, id: String, asset: String, jpeg: File) {
+        val ready = File(dir,"$id.ready")
+        if (ready.exists() && ready.readText() == asset) return
+        if (ready.exists()) invalidate(dir,id)
+        val receipt = File(dir,"$id.confirm")
+        val saved = receipt.takeIf { it.exists() }?.readText()
+        // Older clients persisted just the timestamp. Keep their in-flight key.
+        val legacy = saved != null && !saved.startsWith("{")
+        val previous = if (saved != null && !legacy) JSONObject(saved) else null
+        val consent = previous?.takeIf { it.getString("asset_id") == asset }
+            ?: JSONObject().put("asset_id",asset).put("confirmed_at",if (legacy) saved else now())
+                .put("key",if (legacy) "original$id" else uuid())
+        if (consent !== previous) receipt.persist(consent.toString())
+        val meta = JSONObject().put("kind","original").put("asset_id",asset)
+            .put("confirmed_at",consent.getString("confirmed_at"))
+        try {
+            val result = post(path,consent.getString("key"),meta,jpeg)
+            check(result.getBoolean("original_ready"))
+            ready.persist(asset)
+        } catch (failure: UploadFailure) {
+            if (failure.code == "MISSING_ORIGINALS") invalidate(dir,id)
+            throw failure
+        }
     }
 
     fun sync(dir: File, originals: Set<String>) {
@@ -74,6 +167,7 @@ class Upload(private val base: String, private val token: String,
         val voices = dir.entries("voice")
         val photos = dir.entries("photo")
         val assets = mutableMapOf<String,String>()
+        val selected = mutableSetOf<String>()
         photos.forEachIndexed { i, f ->
             val id = f.nameWithoutExtension
             val mapping = File(dir,"$id.asset")
@@ -86,15 +180,8 @@ class Upload(private val base: String, private val token: String,
                 thumb?.delete()
             }
             assets[id] = mapping.readText()
-            val ready = File(dir,"$id.ready")
-            if (id in originals && !ready.exists()) {
-                val consent = File(dir,"$id.confirm")
-                if (!consent.exists()) consent.persist(now())
-                val result = post(path,"original$id",JSONObject().put("kind","original")
-                    .put("asset_id",mapping.readText()).put("confirmed_at",consent.readText()),jpeg)
-                check(result.getBoolean("original_ready"))
-                ready.persist("ok")
-            }
+            val asset = assets.getValue(id)
+            if (id in originals && selected.add(asset)) sendOriginal(path,dir,id,asset,jpeg)
         }
         for (f in voices) {
             val id = f.nameWithoutExtension
@@ -145,10 +232,14 @@ class Upload(private val base: String, private val token: String,
     }
 }
 
-fun decodePhoto(file: File, sample: Int): Bitmap {
-    val source = BitmapFactory.decodeFile(file.path,BitmapFactory.Options().apply { inSampleSize = sample })
-    val angle = androidx.exifinterface.media.ExifInterface(file).rotationDegrees
-    if (angle == 0) return source
+fun decodePhoto(file: File, sample: Int): Bitmap = file.inputStream().use { input ->
+    // Keep one handle for both reads so a concurrent deletion cannot split them.
+    val angle = androidx.exifinterface.media.ExifInterface(input).rotationDegrees
+    input.channel.position(0)
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val source = BitmapFactory.decodeStream(input,null,options)
+        ?: throw IOException("无法解码照片")
+    if (angle == 0) return@use source
     val matrix = Matrix().apply { postRotate(angle.toFloat()) }
-    return Bitmap.createBitmap(source,0,0,source.width,source.height,matrix,true).also { source.recycle() }
+    Bitmap.createBitmap(source,0,0,source.width,source.height,matrix,true).also { source.recycle() }
 }
