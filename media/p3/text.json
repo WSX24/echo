@@ -1,0 +1,36 @@
+{
+  "version": "1.0",
+  "library_id": "lib1",
+  "title": "泉州两日",
+  "date_range": [
+    "2026-11-02",
+    "2026-11-02"
+  ],
+  "photo_count": 1,
+  "voice_count": 2,
+  "days": [
+    {
+      "date": "2026-11-02",
+      "entries": [
+        {
+          "time": "14:32",
+          "voice_id": "v1",
+          "text": "这个院子太安静了。",
+          "layout": "text",
+          "asset_ids": [
+            "a1"
+          ]
+        },
+        {
+          "time": "14:32",
+          "voice_id": "v3",
+          "text": "墙上还开着花。",
+          "layout": "text",
+          "asset_ids": [
+            "a1"
+          ]
+        }
+      ]
+    }
+  ]
+}

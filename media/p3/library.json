@@ -1,0 +1,48 @@
+{
+  "id": "lib1",
+  "name": "泉州两日",
+  "assets": [
+    {
+      "id": "a1",
+      "captured_at": "2026-11-02T14:32:00+08:00",
+      "quality": 0.85,
+      "fingerprint": "demo1",
+      "phash": "aa55aa55aa55aa55"
+    },
+    {
+      "id": "a2",
+      "captured_at": "2026-11-03T09:02:00+08:00",
+      "quality": 0.8,
+      "fingerprint": "demo2",
+      "phash": "0000000000000000"
+    },
+    {
+      "id": "a3",
+      "captured_at": "2026-11-03T09:03:00+08:00",
+      "quality": 0.8,
+      "fingerprint": "demo3",
+      "phash": "ffffffffffffffff"
+    }
+  ],
+  "voices": [
+    {
+      "id": "v1",
+      "recorded_at": "2026-11-02T14:31:57+08:00",
+      "asset_ids": [
+        "a1"
+      ],
+      "binding_source": "auto",
+      "clean_text": "这个院子太安静了。"
+    },
+    {
+      "id": "v2",
+      "recorded_at": "2026-11-03T09:02:00+08:00",
+      "asset_ids": [
+        "a2",
+        "a3"
+      ],
+      "binding_source": "manual",
+      "clean_text": "早上沿着巷子走到码头，回头看时，屋檐和船帆都映在了水里。"
+    }
+  ]
+}
