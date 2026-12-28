@@ -27,12 +27,15 @@
 
 本地 JDK 17 构建 Debug APK，通过 14 项 JVM 测试。覆盖默认关闭、无快门退出、5 秒边界及重开、手动停止、连续拍摄、4 秒分组、单库选择、长按与垃圾箱命中、WAV 头及大小。手势测试覆盖逻辑，系统触感、窗口和跨库切换的 Redmi 验证见真机记录。
 
-跨品牌与完整流程仍需验证的项目
+### 真机验证进度
 
-- [ ] 三个不同品牌的手机记录型号和系统版本，验证拍照方向、连续 10 张、相机进入至首个音频帧小于 120 ms、两分钟长录音与回放。
-- [ ] A 库开启悬浮窗，B 库从应用内拍照，再从悬浮窗拍照，核对各自归属及返回路径。切换、取消、删除后检查列表与详情一致。
-- [ ] 普通拖动、原地长按、移出垃圾箱、命中松手、授权拒绝、后台切换、首次引导和补录上下限。
-- [ ] 使用 P3 实际地址和测试账号验证空库、断网重连、部分分片重试、原片取消、重复上传、录音绑定与详情 revision。使用一次真实出行素材联调。
+Redmi K70 Ultra（Android 16）已完成单机验证，详见[真机记录](Redmi-P2.md)。下列复测仍待完成。
+
+- [ ] **另外两个品牌**。记录机型和系统版本，复测 Redmi 已通过的十连拍、两分钟自动录音、跨库归属、悬浮窗拖放与垃圾箱高亮、后台停录、权限拒绝和补录时长边界。核对切换、取消、删除后的列表与详情状态。
+- [ ] **三品牌验收**。逐机用正立文字核对成片方向，检查扬声器听感、开头是否丢字。Redmi 首批可用 PCM 仍未达到 120 ms 以内，开麦调用返回时间不能代替首批数据时间。首次提前停录疑似触发停止按钮，未最终证实，继续跟踪。
+- [ ] **整机与公网**。已在本地 HTTPS 验证分片重试、原片清理后重传、绑定及 revision 更新。仍需正式公网环境、整机断网重连、真实出行素材和 P1 正式页面全流程验收。
+
+后端和媒体测试合计 93 项。31 项包含 28 项 server.test_app 和 3 项 media.test_handoff；另外 62 项来自 media.test_asr、media.test_evaluate、media.test_media、media.test_ranking，不重复计算交接测试。
 
 ### 独立真机回归
 
@@ -78,7 +81,9 @@ adb shell am instrument -w -e longCapture yes -e class echo.CaptureDeviceTest#tw
 在仓库根目录，使用包含 P3 依赖、cryptography、P4 ASR 依赖和 Playwright Chromium 的隔离环境。先下载并预热 P4 的 paraformer-zh、fsmn-vad、ct-punc 模型。若要验证语义路径，按 media/README.md 准备指定版本的 Chinese-CLIP。安装独立 QA 包及测试包，确保 adb 可用。
 
 ```powershell
-$env:ECHO_FONT = "C:/Windows/Fonts/NotoSansSC-Regular.ttf"
+# 使用本机已安装、含中文且允许用于渲染的 TTF 或 OTF 字体。请按实际路径修改。
+$env:ECHO_FONT = "C:/Windows/Fonts/NotoSansSC-VF.ttf"
+if (-not (Test-Path -LiteralPath $env:ECHO_FONT -PathType Leaf)) { throw "请设置有效的中文字体文件路径" }
 python -m android.test_p3_usb --speech ./fixture.wav --query 安静 --output ./sample.png
 ```
 

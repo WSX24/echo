@@ -100,3 +100,11 @@ Redmi K70 Ultra，Android 16，独立 QA 包，稳定版采集路径。每轮执
 - Android JVM 14 项通过，Lint 0 错误、7 警告。server.test_app 与 media.test_handoff 共 31 项启用真实 ASR 和语义检查后通过，无跳过。media.test_asr、media.test_evaluate、media.test_media 和 media.test_ranking 另有 62 项通过。
 
 尚未验证公网部署、真实出行素材、另外两个品牌及正式页面。早停原始事件仍无法追溯到具体控件，首批可用 PCM 小于 120 ms 仍未达标。
+
+## 2026-12-28 同步 OpenSpec 基线后复测
+
+P2 本地合并提交 068afae 包含 dev f10d929，沿用 OpenSpec CLI 1.4.1。独立导出提交源码构建，排除工作区未提交的录音延迟实验。本次没有重跑手机端仪器测试。
+
+- openspec validate --all --strict 通过，共 1 份正式规范 journal-photo-display，包含 5 条要求。共享照片的判定、顺序、计数和展示由 P4 与 P3 处理，P2 保留每段录音与照片的绑定。
+- Android Debug 主包和测试包构建成功，14 项 JVM 测试通过。Lint 0 错误、5 警告。
+- 启用真实 ASR 和语义验证后共 93 项测试通过，无跳过。server.test_app 28 项与 media.test_handoff 3 项合计 31 项；media.test_asr 21 项、media.test_evaluate 5 项、media.test_media 21 项及 media.test_ranking 15 项另计 62 项。交接用例只统计一次。
