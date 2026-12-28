@@ -1,1 +1,0 @@
-"""Echo Beta HTTP service."""
